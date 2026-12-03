@@ -63,7 +63,7 @@ def parse_godaddy_text(text: str, *, original_filename: str) -> GoDaddyInvoice:
     net_amount = _parse_decimal(_extract(normalized, r"Subtotal\s+([0-9.,]+)\s*€"))
     vat_amount = _parse_decimal(_extract(normalized, r"Impuestos\s+([0-9.,]+)\s*€"))
     gross_amount = _parse_decimal(_extract(normalized, r"Total \(EUR\)\s+([0-9.,]+)\s*€"))
-    vat_percent = _parse_decimal(_extract(normalized, r"VAT \(([0-9.,]+)\s*%\)"))
+    vat_percent = Decimal(_extract(normalized, r"VAT \(([0-9.,]+)\s*%\)").replace(",", "."))
     billing_period_start = invoice_date
     billing_period_end = invoice_date + timedelta(days=364)
     return GoDaddyInvoice(

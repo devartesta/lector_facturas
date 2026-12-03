@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+import json
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -53,6 +54,7 @@ class ConsolidatedPygBundle:
     sl_bundle: PygSlDataBundle | None = field(default=None)
     ltd_bundle: PygLtdDataBundle | None = field(default=None)
     inc_bundle: PygIncDataBundle | None = field(default=None)
+    reconciliation_adjustments: tuple[tuple[str, Decimal, str], ...] = ()
 
 
 def default_output_path(root: Path, year: int) -> Path:
@@ -63,13 +65,27 @@ def month_keys(year: int) -> list[str]:
     return [f"{year}{month:02d}" for month in range(1, 13)]
 
 
+def load_consolidation_adjustments(database_url: str, year: int) -> tuple[tuple[str, Decimal, str], ...]:
+    """GROUP entries are consolidation-only expenses, never legal-entity FX."""
+    import psycopg
+
+    with psycopg.connect(database_url) as conn:
+        rows = conn.execute(
+            "SELECT period_yyyymm, amount_eur, notes FROM invoices.diferencias_divisas "
+            "WHERE company_code='GROUP' AND period_yyyymm LIKE %s ORDER BY period_yyyymm",
+            (f"{year}%",),
+        ).fetchall()
+    return tuple((str(period), Decimal(str(amount)), str(notes or "")) for period, amount, notes in rows)
+
+
 def collect_pyg_consolidated_data(*, year: int, database_url: str | None) -> ConsolidatedPygBundle:
     if not database_url:
         return ConsolidatedPygBundle(year=year, generated_at=datetime.now(UTC))
     sl = get_cached_pyg_bundle(company="sl", year=year, database_url=database_url, builder=collect_pyg_sl_data)
     ltd = get_cached_pyg_bundle(company="ltd", year=year, database_url=database_url, builder=collect_pyg_ltd_data)
     inc = get_cached_pyg_bundle(company="inc", year=year, database_url=database_url, builder=collect_pyg_inc_data)
-    return ConsolidatedPygBundle(year=year, generated_at=datetime.now(UTC), sl_bundle=sl, ltd_bundle=ltd, inc_bundle=inc)
+    return ConsolidatedPygBundle(year=year, generated_at=datetime.now(UTC), sl_bundle=sl, ltd_bundle=ltd, inc_bundle=inc,
+                                 reconciliation_adjustments=load_consolidation_adjustments(database_url, year))
 
 
 def build_pyg_consolidated_workbook(bundle: ConsolidatedPygBundle, output_path: Path) -> Path:
@@ -88,6 +104,14 @@ def build_pyg_consolidated_workbook(bundle: ConsolidatedPygBundle, output_path: 
     _write_data_sheet(wb, "i-sl", "amount_eur", sl_rows)
     _write_data_sheet(wb, "i-ltd", "amount_gbp", ltd_rows)
     _write_data_sheet(wb, "i-inc", "amount_usd", inc_rows)
+    adjustments = wb.create_sheet("i-adjustments")
+    adjustments.append(["yyyymm", "expense_eur", "provenance"])
+    for period, amount, notes in bundle.reconciliation_adjustments:
+        adjustments.append([period, float(amount), notes])
+        provenance = json.loads(notes) if notes.startswith("{") else {}
+        rounding = Decimal(str(provenance.get("workbook_rounding_expense_eur", "0")))
+        if rounding:
+            adjustments.append([period, float(rounding), "Workbook-only FX rounding; not another booked expense"])
     _write_fx_rates_sheet(wb, fx_rate_rows)
 
     # ── Build P&G with formulas ────────────────────────────────────────────
@@ -129,16 +153,10 @@ def _aggregate_all(
             if row.line_item in {"Ltd", "Inc"}:
                 # Shared services interco: excluded entirely from consolidated
                 continue
-            if row.detail in {"renting_cnc", "renting_coche"}:
-                # Renting interco: income from HANNUN/QHANDS, offset by the related lease expense
-                continue
             c, a = fx.convert(amount=row.amount_net, source_currency=row.currency, reporting_currency="EUR", yyyymm=row.yyyymm)
             sl_amounts[(row.yyyymm, "services_ext")] += c.amount_reporting; fx_audit.append(a)
         for row in b.expense_rows:
-            if row.subcategory in {"manufacturing", "logistics", "royalties", "marketing", "staff", "administration", "technology", "otros_gastos"}:
-                # Exclude BBVACNC (CNC machine leasing): offset by renting_cnc income above
-                if row.supplier_code == "BBVACNC":
-                    continue
+            if row.subcategory in {"manufacturing", "logistics", "royalties", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos"}:
                 c, a = fx.convert(amount=row.amount_net, source_currency=row.currency, reporting_currency="EUR", yyyymm=row.yyyymm)
                 sl_amounts[(row.yyyymm, row.subcategory)] += c.amount_reporting; fx_audit.append(a)
         for row in b.payment_fee_rows:
@@ -166,10 +184,10 @@ def _aggregate_all(
             c, a = fx.convert(amount=row.amount_net, source_currency=row.currency, reporting_currency=RC, yyyymm=row.yyyymm)
             ltd_amounts[(row.yyyymm, "payment_fees")] += c.amount_reporting; fx_audit.append(a)
         for yyyymm, amt in b.otros_ingresos_by_period.items():
-            c, a = fx.convert(amount=amt, source_currency="EUR", reporting_currency=RC, yyyymm=yyyymm)
+            c, a = fx.convert(amount=b.otros_ingresos_eur_by_period.get(yyyymm, amt), source_currency="EUR", reporting_currency=RC, yyyymm=yyyymm)
             ltd_amounts[(yyyymm, "otros_ingresos")] += c.amount_reporting; fx_audit.append(a)
         for yyyymm, amt in b.diferencias_divisas_by_period.items():
-            c, a = fx.convert(amount=amt, source_currency="EUR", reporting_currency=RC, yyyymm=yyyymm)
+            c, a = fx.convert(amount=b.diferencias_divisas_eur_by_period.get(yyyymm, amt), source_currency="EUR", reporting_currency=RC, yyyymm=yyyymm)
             ltd_amounts[(yyyymm, "diferencias_divisas")] += c.amount_reporting; fx_audit.append(a)
         for yyyymm, amt in b.frame_consumed_by_period.items():
             ltd_amounts[(yyyymm, "manufacturing")] += amt
@@ -305,6 +323,8 @@ _ROWS: list[tuple[str, str, int, str]] = [
     ("staff",                   "Staff",                                     2, "section"),
     ("administration",          "Administration",                            2, "section"),
     ("technology",              "Technology",                                2, "section"),
+    ("travel_expenses",         "Travel & Expenses",                          2, "section"),
+    ("amortization",            "Amortization",                               2, "section"),
     ("otros_gastos",            "Uncategorized Expenses",                    2, "section"),
     ("diferencias_divisas",     "Currency Adjustment",                       1, "section"),
     ("profit",                  "PROFIT",                                    0, "kpi"),
@@ -411,9 +431,12 @@ def _write_col_formulas(ws, col: str, row_map: dict[str, int]) -> None:
     ws[f"{col}{rm['staff']}"]           = f"={sl('staff')}"
     ws[f"{col}{rm['administration']}"]  = f"={sl('administration')}+{ltd('administration')}+{inc('administration')}"
     ws[f"{col}{rm['technology']}"]      = f"={sl('technology')}+{ltd('technology')}+{inc('technology')}"
+    ws[f"{col}{rm['travel_expenses']}"] = f"={sl('travel_expenses')}"
+    ws[f"{col}{rm['amortization']}"] = f"={sl('amortization')}"
     ws[f"{col}{rm['otros_gastos']}"]    = f"={sl('otros_gastos')}+{ltd('otros_gastos')}+{inc('otros_gastos')}"
     ws[f"{col}{rm['diferencias_divisas']}"] = (
         f"={sl('diferencias_divisas')}+{ltd('diferencias_divisas')}+{inc('diferencias_divisas')}"
+        f"+SUMIFS('i-adjustments'!$B:$B,'i-adjustments'!$A:$A,{col}$1)"
     )
 
     # ── Derived rows (formulas referencing other cells in this sheet) ────────
@@ -424,7 +447,7 @@ def _write_col_formulas(ws, col: str, row_map: dict[str, int]) -> None:
     )
     ws[f"{col}{rm['opex']}"] = (
         f"={col}{rm['marketing']}+{col}{rm['staff']}+{col}{rm['administration']}"
-        f"+{col}{rm['technology']}+{col}{rm['otros_gastos']}"
+        f"+{col}{rm['technology']}+{col}{rm['travel_expenses']}+{col}{rm['amortization']}+{col}{rm['otros_gastos']}"
     )
     ws[f"{col}{rm['expenses']}"]  = f"={col}{rm['cogs']}+{col}{rm['opex']}"
     ws[f"{col}{rm['gross_margin']}"] = f"={col}{rm['product_sales']}-{col}{rm['manufacturing']}"

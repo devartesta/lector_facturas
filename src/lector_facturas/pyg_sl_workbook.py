@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover
     dict_row = None
 
 from lector_facturas.fx_rates import EcbFxService, FxRateAuditRow
+from lector_facturas.shared_services_provisions import filter_shared_services_provisions
 from lector_facturas.pyg_daily_sales import (
     SHOPIFY_COUNTRY_DAILY_AVERAGE_LABEL,
     SHOPIFY_DAILY_AVERAGE_LABEL,
@@ -160,6 +161,7 @@ def _ordered_shopify_markets(rows: list[StageRow]) -> tuple[str, ...]:
 
 
 def _collect_sl_shopify_sales_rows(*, conn: Any, year: int) -> list[dict[str, Any]]:
+    from lector_facturas.inc_sales_accounting import payout_backed_sales_detail_sql
     amount_currency_sql = """
         CASE
             WHEN d.payment_currency = 'EUR' THEN 'EUR'
@@ -254,6 +256,8 @@ def _collect_sl_shopify_sales_rows(*, conn: Any, year: int) -> list[dict[str, An
                     'presentment_currency', j.raw_json -> 'presentment_currency',
                     'total_price_set', j.raw_json -> 'total_price_set',
                     'current_total_price_set', j.raw_json -> 'current_total_price_set',
+                    'current_subtotal_price_set', j.raw_json -> 'current_subtotal_price_set',
+                    'total_shipping_price_set', j.raw_json -> 'total_shipping_price_set',
                     'total_tax_set', j.raw_json -> 'total_tax_set',
                     'current_total_tax_set', j.raw_json -> 'current_total_tax_set',
                     'refunds', j.raw_json -> 'refunds'
@@ -262,7 +266,7 @@ def _collect_sl_shopify_sales_rows(*, conn: Any, year: int) -> list[dict[str, An
             v.same_month_refund_yyyymm AS _same_month_refund_yyyymm,
             v.same_month_refund_amount_presentment AS _same_month_refund_amount_presentment,
             v.gross_presentment_original AS _gross_presentment_original
-        FROM finance.{table_name} d
+        FROM ({payout_backed_sales_detail_sql(table_name[-6:], 'SL')}) d
         LEFT JOIN shopify.ventas_{table_name[-6:]} v
           ON d.order_name = v.order_name
         LEFT JOIN shopify.json_orders j
@@ -271,11 +275,6 @@ def _collect_sl_shopify_sales_rows(*, conn: Any, year: int) -> list[dict[str, An
           AND COALESCE(d.shipping_country_code, 'XX') NOT IN ('GB', 'US')
           AND COALESCE(v.is_choose_tag, 0) = 0
           AND COALESCE(v.is_toasty_tag, 0) = 0
-          AND (
-                COALESCE(d.is_rever_tag, 0) = 0
-                OR COALESCE(d.payment_gateway_names, '[]'::jsonb)
-                   @> '["shopify_payments"]'::jsonb
-          )
         """
         for table_name in table_names
     )
@@ -376,6 +375,8 @@ def _merge_sl_sales_rows(
 def collect_pyg_sl_data(*, year: int, database_url: str | None) -> PygSlDataBundle:
     if not database_url or psycopg is None:
         return PygSlDataBundle(year, datetime.now(UTC), (), (), (), (), (), (), (), (), tuple(DEFAULT_SHOPIFY_MARKETS))
+    from lector_facturas.sales_month_close import preserve_closed_sales_year
+    preserve_closed_sales_year(database_url=database_url, company="SL", year=year)
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         shared_services = conn.execute(
             """
@@ -585,6 +586,10 @@ def collect_pyg_sl_data(*, year: int, database_url: str | None) -> PygSlDataBund
         ):
             continue
         supplier_meta = supplier_map.get(supplier_code)
+        # Acquisition invoices are archived; only approved amortization
+        # charges may reach OPEX after the schedule is decided.
+        if supplier_meta and supplier_meta["destination_path"] == "expenses/opex/amortization":
+            continue
         if supplier_meta and str(supplier_meta["destination_path"]).startswith("expenses/"):
             _, category, subcategory = str(supplier_meta["destination_path"]).split("/", 2)
             expense_rows.append(ExpenseRow(effective_yyyymm, COMPANY_CODE, category, subcategory, supplier_code, division_invoice.lower(), amount_net, currency, "documents", invoice_number, drive_url))
@@ -594,6 +599,7 @@ def collect_pyg_sl_data(*, year: int, database_url: str | None) -> PygSlDataBund
         expense_rows.append(ExpenseRow(str(row["period_yyyymm"]), COMPANY_CODE, "opex", "staff", "PAYROLL", "", _decimal(row["total_company_cost_amount"]), str(row["currency_code"] or "EUR"), "payroll_documents"))
     for row in otros_gastos:
         expense_rows.append(ExpenseRow(str(row["period_yyyymm"]), COMPANY_CODE, "opex", "otros_gastos", "OTROSGASTOS", str(row["notes"] or ""), _decimal(row["amount_eur"]), "EUR", "otros_gastos"))
+    shared_services = filter_shared_services_provisions(shared_services)
     for row in shared_services:
         service_line = "Ltd" if str(row["company_code"]).upper() == "LTD" else "Inc"
         service_rows.append(
@@ -667,9 +673,9 @@ def build_pyg_sl_workbook(bundle: PygSlDataBundle, output_path: Path) -> Path:
         ["entity", COMPANY_CODE],
         ["year", bundle.year],
         ["generated_at_utc", generated_at_utc.replace(microsecond=0).isoformat().replace("+00:00", "Z")],
-        ["pct_staff_uk", 0.15],
+        ["pct_staff_uk", 0.10],
         ["pct_staff_us", 0.10],
-        ["pct_admin_uk", 0.15],
+        ["pct_admin_uk", 0.10],
         ["pct_admin_us", 0.10],
     ])
     _sheet(wb, "i-shopify-sl", ["yyyymm", "entity", "line_item", "detail", "amount_original", "currency_original", "reporting_currency", "fx_rate", "amount_reporting", "source", "invoice_number", "drive_url"], shopify_sheet_rows)
@@ -815,7 +821,7 @@ def _shared_services_breakdown(
             if not isinstance(item, dict):
                 continue
             concept = str(item.get("concept") or "").lower()
-            if concept == "administrative":
+            if concept in {"administrative", "administrativo", "administrativos"}:
                 concept = "administration"
             if concept not in {"marketing", "royalties", "staff", "administration"}:
                 continue
@@ -1089,10 +1095,17 @@ def _main_sheet(wb: Workbook, bundle: PygSlDataBundle) -> dict[str, int]:
         ws[f"C{row + idx}"] = code
     row += len(marketing_google_detail_rows)
     marketing_rows = [pos["marketing_meta"], pos["marketing_google"]]
+    for supplier in groups['marketing']:
+        if supplier not in ('METAADS', 'GOOGLEADS'):
+            ws[f'C{row}'] = supplier
+            marketing_rows.append(row)
+            row += 1
     pos["marketing_pct"] = row; ws[f"C{row}"] = "Sales / mkt EU"; ws[f"C{row}"].font = BOLD; row += 1
     pos["staff_header"] = row; ws[f"C{row}"] = "Staff"; ws[f"C{row}"].font = BOLD; row += 1
-    staff_rows = [row, row + 1]
-    ws[f"C{row}"] = "PAYROLL"; ws[f"C{row + 1}"] = "DOSCONSULTING"; row += 2
+    staff_rows = list(range(row, row + len(groups['staff'])))
+    for idx, supplier in enumerate(groups['staff']):
+        ws[f"C{row + idx}"] = supplier
+    row += len(staff_rows)
     pos["administration_header"] = row; ws[f"C{row}"] = "Administration"; ws[f"C{row}"].font = BOLD; row += 1
     administration_rows: list[int] = []
     administration_detail_rows: dict[int, list[int]] = {}
@@ -1112,6 +1125,16 @@ def _main_sheet(wb: Workbook, bundle: PygSlDataBundle) -> dict[str, int]:
     for idx, supplier in enumerate(groups["technology"]):
         ws[f"C{row + idx}"] = supplier
     row += len(technology_rows)
+    pos["travel_expenses_header"] = row; ws[f"C{row}"] = "Travel & Expenses"; ws[f"C{row}"].font = BOLD; row += 1
+    travel_rows = list(range(row, row + len(groups["travel_expenses"])))
+    for idx, supplier in enumerate(groups["travel_expenses"]):
+        ws[f"C{row + idx}"] = supplier
+    row += len(travel_rows)
+    pos["amortization_header"] = row; ws[f"C{row}"] = "Amortization"; ws[f"C{row}"].font = BOLD; row += 1
+    amortization_rows = list(range(row, row + len(groups["amortization"])))
+    for idx, supplier in enumerate(groups["amortization"]):
+        ws[f"C{row + idx}"] = supplier
+    row += len(amortization_rows)
     pos["otros_gastos"] = row; ws[f"C{row}"] = "Uncategorized Expenses"; ws[f"C{row}"].font = BOLD; row += 1
     pos["diferencias_divisas"] = row; ws[f"B{row}"] = "Currency Adjustment"; ws[f"B{row}"].font = BOLD; row += 2
     pos["profit"] = row; ws[f"A{row}"] = "PROFIT"; ws[f"A{row}"].font = BOLD; row += 1
@@ -1152,6 +1175,8 @@ def _main_sheet(wb: Workbook, bundle: PygSlDataBundle) -> dict[str, int]:
         administration_rows=administration_rows,
         administration_detail_rows=administration_detail_rows,
         technology_rows=technology_rows,
+        travel_rows=travel_rows,
+        amortization_rows=amortization_rows,
     )
     for idx, yyyymm in enumerate(month_keys(bundle.year), start=4):
         amount = bundle.otros_ingresos_by_period.get(yyyymm)
@@ -1182,6 +1207,8 @@ def _main_sheet(wb: Workbook, bundle: PygSlDataBundle) -> dict[str, int]:
         administration_rows=administration_rows,
         administration_detail_rows=administration_detail_rows,
         technology_rows=technology_rows,
+        travel_rows=travel_rows,
+        amortization_rows=amortization_rows,
     )
     _add_navigation_links(
         ws,
@@ -1199,6 +1226,8 @@ def _main_sheet(wb: Workbook, bundle: PygSlDataBundle) -> dict[str, int]:
         administration_rows=administration_rows,
         administration_detail_rows=administration_detail_rows,
         technology_rows=technology_rows,
+        travel_rows=travel_rows,
+        amortization_rows=amortization_rows,
     )
     for row in range(3, pos["profit_pct"] + 1):
         for col in range(4, 18):
@@ -1294,8 +1323,11 @@ def _shared_services_sheet(wb: Workbook, bundle: PygSlDataBundle, pos: dict[str,
     ad_row = pos["administration_header"]
     tech_row = pos["technology_header"]
 
-    def p(key: str) -> str:
+    def p(key: str, period: str) -> str:
         """VLOOKUP al sheet params para obtener el parámetro configurable."""
+        if period < "202610":
+            uk = key.endswith("_uk")
+            return str((0.15 if uk else 0.10) if period < "202608" else (0.10 if uk else 0.05))
         return f'VLOOKUP("{key}",params!$A:$B,2,0)'
 
     def shared_value(yyyymm: str, entity: str, concept: str, fallback: str) -> float | str:
@@ -1318,10 +1350,10 @@ def _shared_services_sheet(wb: Workbook, bundle: PygSlDataBundle, pos: dict[str,
         )
         ws[f"{col}{LTD_RY}"] = shared_value(yyyymm, "Ltd", "royalties", str(ws[f"{col}{LTD_RY}"].value))
         # Staff UK: % configurable del total staff SL
-        ws[f"{col}{LTD_ST}"] = f"='P&G-SL'!{col}{st_row}*{p('pct_staff_uk')}"
+        ws[f"{col}{LTD_ST}"] = f"='P&G-SL'!{col}{st_row}*{p('pct_staff_uk', yyyymm)}"
         ws[f"{col}{LTD_ST}"] = shared_value(yyyymm, "Ltd", "staff", str(ws[f"{col}{LTD_ST}"].value))
         # Admin UK: % configurable del total (administration + technology) SL
-        ws[f"{col}{LTD_AD}"] = f"=('P&G-SL'!{col}{ad_row}+'P&G-SL'!{col}{tech_row})*{p('pct_admin_uk')}"
+        ws[f"{col}{LTD_AD}"] = f"=('P&G-SL'!{col}{ad_row}+'P&G-SL'!{col}{tech_row})*{p('pct_admin_uk', yyyymm)}"
         ws[f"{col}{LTD_AD}"] = shared_value(yyyymm, "Ltd", "administration", str(ws[f"{col}{LTD_AD}"].value))
         # Totales LTD
         ws[f"{col}{LTD_EUR}"] = f"=SUM({col}{LTD_MK}:{col}{LTD_AD})"
@@ -1341,9 +1373,9 @@ def _shared_services_sheet(wb: Workbook, bundle: PygSlDataBundle, pos: dict[str,
             f"'i-royalties-scope-sl'!$B:$B,\"us\")"
         )
         ws[f"{col}{INC_RY}"] = shared_value(yyyymm, "Inc", "royalties", str(ws[f"{col}{INC_RY}"].value))
-        ws[f"{col}{INC_ST}"] = f"='P&G-SL'!{col}{st_row}*{p('pct_staff_us')}"
+        ws[f"{col}{INC_ST}"] = f"='P&G-SL'!{col}{st_row}*{p('pct_staff_us', yyyymm)}"
         ws[f"{col}{INC_ST}"] = shared_value(yyyymm, "Inc", "staff", str(ws[f"{col}{INC_ST}"].value))
-        ws[f"{col}{INC_AD}"] = f"=('P&G-SL'!{col}{ad_row}+'P&G-SL'!{col}{tech_row})*{p('pct_admin_us')}"
+        ws[f"{col}{INC_AD}"] = f"=('P&G-SL'!{col}{ad_row}+'P&G-SL'!{col}{tech_row})*{p('pct_admin_us', yyyymm)}"
         ws[f"{col}{INC_AD}"] = shared_value(yyyymm, "Inc", "administration", str(ws[f"{col}{INC_AD}"].value))
         ws[f"{col}{INC_EUR}"] = f"=SUM({col}{INC_MK}:{col}{INC_AD})"
         ws[f"{col}{INC_USD}"] = (
@@ -1422,6 +1454,8 @@ def _fill_month_formulas(
     administration_rows: list[int],
     administration_detail_rows: dict[int, list[int]],
     technology_rows: list[int],
+    travel_rows: list[int],
+    amortization_rows: list[int],
 ) -> None:
     for col in [get_column_letter(i) for i in range(4, 16)]:
         for row in shopify_rows:
@@ -1443,7 +1477,7 @@ def _fill_month_formulas(
         ws[f"{col}{pos['services_header']}"] = f"=SUM({col}{service_rows[0]}:{col}{service_rows[-1]})"
         ws[f"{col}{pos['product_sales']}"] = f"={col}{pos['shopify_header']}+{col}{pos['marketplaces_header']}+{col}{pos['rappels_header']}+{col}{pos['supplies_header']}"
         ws[f"{col}{pos['turnover']}"] = f"={col}{pos['product_sales']}+{col}{pos['services_header']}+{col}{pos['otros_ingresos']}"
-        for row in manufacturing_rows + logistics_rows + [pos["royalties_detail"]] + payment_fee_rows + marketing_rows + marketing_meta_detail_rows + marketing_google_detail_rows + staff_rows + administration_rows + [detail_row for rows in administration_detail_rows.values() for detail_row in rows] + technology_rows:
+        for row in manufacturing_rows + logistics_rows + [pos["royalties_detail"]] + payment_fee_rows + marketing_rows + marketing_meta_detail_rows + marketing_google_detail_rows + staff_rows + administration_rows + [detail_row for rows in administration_detail_rows.values() for detail_row in rows] + technology_rows + travel_rows + amortization_rows:
             if ws[f"C{row}"].value:
                 if row in payment_fee_rows:
                     ws[f"{col}{row}"] = f'=SUMIFS(\'g-payment-fees-sl\'!$H:$H,\'g-payment-fees-sl\'!$A:$A,{col}$1,\'g-payment-fees-sl\'!$C:$C,$C{row})'
@@ -1462,6 +1496,8 @@ def _fill_month_formulas(
                         "marketing" if row in marketing_rows else
                         "staff" if row in staff_rows else
                         "administration" if row in administration_rows else
+                        "travel_expenses" if row in travel_rows else
+                        "amortization" if row in amortization_rows else
                         "technology"
                     )
                     ws[f"{col}{row}"] = f'=SUMIFS(\'g-expenses-sl\'!$K:$K,\'g-expenses-sl\'!$A:$A,{col}$1,\'g-expenses-sl\'!$D:$D,"{subcategory}",\'g-expenses-sl\'!$E:$E,$C{row})'
@@ -1488,14 +1524,16 @@ def _fill_month_formulas(
         ws[f"{col}{pos['contributive_margin_pct']}"] = f'=IFERROR({col}{pos["contributive_margin"]}/{col}{pos["product_sales"]},0)'
         ws[f"{col}{pos['marketing_meta']}"] = f"=SUM({col}{marketing_meta_detail_rows[0]}:{col}{marketing_meta_detail_rows[-1]})"
         ws[f"{col}{pos['marketing_google']}"] = f"=SUM({col}{marketing_google_detail_rows[0]}:{col}{marketing_google_detail_rows[-1]})"
-        ws[f"{col}{pos['marketing_header']}"] = f"={col}{pos['marketing_meta']}+{col}{pos['marketing_google']}"
+        ws[f"{col}{pos['marketing_header']}"] = '=' + '+'.join(f'{col}{r}' for r in marketing_rows)
         shopify_total_for_ratio = "+".join(f"{col}{row}" for row in shopify_rows)
         ws[f"{col}{pos['marketing_pct']}"] = f'=IFERROR(({shopify_total_for_ratio})/({col}{marketing_meta_detail_rows[0]}+{col}{marketing_google_detail_rows[0]}),0)'
         ws[f"{col}{pos['staff_header']}"] = f"=SUM({col}{staff_rows[0]}:{col}{staff_rows[-1]})"
         ws[f"{col}{pos['administration_header']}"] = "=" + "+".join(f"{col}{row}" for row in administration_rows)
         ws[f"{col}{pos['technology_header']}"] = f"=SUM({col}{technology_rows[0]}:{col}{technology_rows[-1]})"
+        ws[f"{col}{pos['travel_expenses_header']}"] = "=" + ("+".join(f"{col}{r}" for r in travel_rows) or "0")
+        ws[f"{col}{pos['amortization_header']}"] = "=" + ("+".join(f"{col}{r}" for r in amortization_rows) or "0")
         ws[f"{col}{pos['otros_gastos']}"] = f'=SUMIFS(\'g-expenses-sl\'!$K:$K,\'g-expenses-sl\'!$A:$A,{col}$1,\'g-expenses-sl\'!$D:$D,"otros_gastos")'
-        ws[f"{col}{pos['opex']}"] = f"={col}{pos['marketing_header']}+{col}{pos['staff_header']}+{col}{pos['administration_header']}+{col}{pos['technology_header']}+{col}{pos['otros_gastos']}"
+        ws[f"{col}{pos['opex']}"] = f"={col}{pos['marketing_header']}+{col}{pos['staff_header']}+{col}{pos['administration_header']}+{col}{pos['technology_header']}+{col}{pos['travel_expenses_header']}+{col}{pos['amortization_header']}+{col}{pos['otros_gastos']}"
         ws[f"{col}{pos['expenses']}"] = f"={col}{pos['cogs']}+{col}{pos['opex']}"
         ws[f"{col}{pos['profit']}"] = f"={col}{pos['turnover']}-{col}{pos['cogs']}-{col}{pos['opex']}-{col}{pos['diferencias_divisas']}"
         ws[f"{col}{pos['profit_pct']}"] = f'=IFERROR({col}{pos["profit"]}/{col}{pos["product_sales"]},0)'
@@ -1672,9 +1710,18 @@ def _count_sheet_sl(wb: Workbook, bundle: PygSlDataBundle) -> None:
         lbl("C", row + idx, code)
     row += len(marketing_google_detail_rows)
 
+    marketing_extra_rows = []
+    for supplier in groups['marketing']:
+        if supplier not in ('METAADS', 'GOOGLEADS'):
+            lbl('C', row, supplier)
+            marketing_extra_rows.append(row)
+            row += 1
+
     pos["staff_header"] = row; lbl("C", row, "Staff", bold=True); row += 1
-    staff_rows_list = [row, row + 1]
-    lbl("C", row, "PAYROLL"); lbl("C", row + 1, "DOSCONSULTING"); row += 2
+    staff_rows_list = list(range(row, row + len(groups['staff'])))
+    for idx, supplier in enumerate(groups['staff']):
+        lbl('C', row + idx, supplier)
+    row += len(staff_rows_list)
 
     pos["administration_header"] = row; lbl("C", row, "Administration", bold=True); row += 1
     administration_rows_list: list[int] = []
@@ -1696,6 +1743,16 @@ def _count_sheet_sl(wb: Workbook, bundle: PygSlDataBundle) -> None:
     for idx, supplier in enumerate(groups["technology"]):
         lbl("C", row + idx, supplier)
     row += len(technology_rows_list)
+    pos["travel_expenses_header"] = row; lbl("C", row, "Travel & Expenses", bold=True); row += 1
+    travel_rows_list = list(range(row, row + len(groups["travel_expenses"])))
+    for idx, supplier in enumerate(groups["travel_expenses"]):
+        lbl("C", row + idx, supplier)
+    row += len(travel_rows_list)
+    pos["amortization_header"] = row; lbl("C", row, "Amortization", bold=True); row += 1
+    amortization_rows_list = list(range(row, row + len(groups["amortization"])))
+    for idx, supplier in enumerate(groups["amortization"]):
+        lbl("C", row + idx, supplier)
+    row += len(amortization_rows_list)
     pos["otros_gastos"] = row; lbl("C", row, "Uncategorized Expenses", bold=True); row += 1
     pos["diferencias_divisas"] = row; lbl("B", row, "Currency Adjustment", bold=True); row += 1
     max_data_row = row - 1
@@ -1760,11 +1817,16 @@ def _count_sheet_sl(wb: Workbook, bundle: PygSlDataBundle) -> None:
         write_counts(r, lambda yyyymm, reg=region: exp_sc_det[("marketing", "GOOGLEADS", reg)][yyyymm])
         leaf_rows.append(r)
 
+    for r in marketing_extra_rows:
+        supplier = ws[f'C{r}'].value
+        write_counts(r, lambda yyyymm, s=supplier: exp_sc[('marketing', s)][yyyymm])
+        leaf_rows.append(r)
+
     # Staff
-    write_counts(staff_rows_list[0], lambda yyyymm: exp_sc[("staff", "PAYROLL")][yyyymm])
-    leaf_rows.append(staff_rows_list[0])
-    write_counts(staff_rows_list[1], lambda yyyymm: exp_sc[("staff", "DOSCONSULTING")][yyyymm])
-    leaf_rows.append(staff_rows_list[1])
+    for staff_row in staff_rows_list:
+        supplier = ws[f'C{staff_row}'].value
+        write_counts(staff_row, lambda yyyymm, code=supplier: exp_sc[('staff', code)][yyyymm])
+        leaf_rows.append(staff_row)
 
     # Administration
     for admin_row in administration_rows_list:
@@ -1783,6 +1845,14 @@ def _count_sheet_sl(wb: Workbook, bundle: PygSlDataBundle) -> None:
     # Technology
     for r, supplier in zip(technology_rows_list, groups["technology"]):
         write_counts(r, lambda yyyymm, s=supplier: exp_sc[("technology", s)][yyyymm])
+        leaf_rows.append(r)
+
+    for r, supplier in zip(travel_rows_list, groups["travel_expenses"]):
+        write_counts(r, lambda yyyymm, s=supplier: exp_sc[("travel_expenses", s)][yyyymm])
+        leaf_rows.append(r)
+
+    for r, supplier in zip(amortization_rows_list, groups["amortization"]):
+        write_counts(r, lambda yyyymm, s=supplier: exp_sc[("amortization", s)][yyyymm])
         leaf_rows.append(r)
 
     # Otros gastos (count rows with supplier_code='OTROSGASTOS')
@@ -1808,12 +1878,14 @@ def _count_sheet_sl(wb: Workbook, bundle: PygSlDataBundle) -> None:
     write_sum_rows(pos["cogs"], manufacturing_rows_list + logistics_rows_list + [pos["royalties_detail"]] + payment_fee_rows_list)
     write_sum_rows(pos["marketing_meta"], marketing_meta_detail_rows)
     write_sum_rows(pos["marketing_google"], marketing_google_detail_rows)
-    write_sum_rows(pos["marketing_header"], [pos["marketing_meta"], pos["marketing_google"]])
+    write_sum_rows(pos["marketing_header"], [pos["marketing_meta"], pos["marketing_google"], *marketing_extra_rows])
     write_sum_rows(pos["staff_header"], staff_rows_list)
     all_admin_leaf = [d for dr in administration_detail_rows.values() for d in dr] or administration_rows_list
     write_sum_rows(pos["administration_header"], all_admin_leaf)
     write_sum_rows(pos["technology_header"], technology_rows_list)
-    write_sum_rows(pos["opex"], [pos["marketing_header"], pos["staff_header"], pos["administration_header"], pos["technology_header"], pos["otros_gastos"]])
+    write_sum_rows(pos["travel_expenses_header"], travel_rows_list)
+    write_sum_rows(pos["amortization_header"], amortization_rows_list)
+    write_sum_rows(pos["opex"], [pos["marketing_header"], pos["staff_header"], pos["administration_header"], pos["technology_header"], pos["travel_expenses_header"], pos["amortization_header"], pos["otros_gastos"]])
     write_sum_rows(pos["expenses"], [pos["cogs"], pos["opex"]])
 
     # ── Styling ──────────────────────────────────────────────────────────────
@@ -1823,7 +1895,7 @@ def _count_sheet_sl(wb: Workbook, bundle: PygSlDataBundle) -> None:
         pos["shopify_header"], pos["marketplaces_header"], pos["rappels_header"], pos["supplies_header"],
         pos["manufacturing_header"], pos["logistics_header"], pos["royalties_header"], pos["payment_fees_header"],
         pos["marketing_header"], pos["marketing_meta"], pos["marketing_google"], pos["staff_header"],
-        pos["administration_header"], pos["technology_header"], pos["otros_gastos"], pos["otros_ingresos"],
+        pos["administration_header"], pos["technology_header"], pos["travel_expenses_header"], pos["amortization_header"], pos["otros_gastos"], pos["otros_ingresos"],
         pos["diferencias_divisas"],
     }
     for r in range(4, max_data_row + 1):
@@ -1875,6 +1947,8 @@ def _apply_layout(
     administration_rows: list[int],
     administration_detail_rows: dict[int, list[int]],
     technology_rows: list[int],
+    travel_rows: list[int],
+    amortization_rows: list[int],
 ) -> None:
     flattened_admin_detail_rows = [detail_row for rows in administration_detail_rows.values() for detail_row in rows]
     percent_rows = {
@@ -1890,7 +1964,7 @@ def _apply_layout(
     section_rows = {
         pos["shopify_header"], pos["marketplaces_header"], pos["rappels_header"], pos["supplies_header"],
         pos["manufacturing_header"], pos["logistics_header"], pos["royalties_header"], pos["payment_fees_header"],
-        pos["marketing_header"], pos["marketing_meta"], pos["marketing_google"], pos["staff_header"], pos["administration_header"], pos["technology_header"],
+        pos["marketing_header"], pos["marketing_meta"], pos["marketing_google"], pos["staff_header"], pos["administration_header"], pos["technology_header"], pos["travel_expenses_header"], pos["amortization_header"],
         pos["otros_gastos"],
         pos["otros_ingresos"],
         pos["diferencias_divisas"],
@@ -1910,6 +1984,8 @@ def _apply_layout(
         + administration_rows
         + flattened_admin_detail_rows
         + technology_rows
+        + travel_rows
+        + amortization_rows
     )
     level_1_rows = subtotal_rows
     level_2_rows = section_rows | percent_rows | ratio_rows
@@ -1995,6 +2071,8 @@ def _apply_layout(
         _collapse_group(ws, rows, level=1)
     _collapse_group(ws, administration_rows, level=1)
     _collapse_group(ws, technology_rows, level=1)
+    _collapse_group(ws, travel_rows, level=1)
+    _collapse_group(ws, amortization_rows, level=1)
     ws.column_dimensions["A"].width = 34
     ws.column_dimensions["B"].hidden = True
     ws.column_dimensions["C"].hidden = True
@@ -2020,7 +2098,8 @@ def _collapse_group(ws, rows: list[int], *, level: int) -> None:
 
 
 def _provider_groups(rows: tuple[ProviderCatalogRow, ...]) -> dict[str, list[str]]:
-    groups = {"manufacturing": [], "logistics": [], "administration": [], "technology": []}
+    groups = {"manufacturing": [], "logistics": [], "administration": [], "technology": [], "travel_expenses": [], "amortization": [],
+              "staff": ['PAYROLL', 'DOSCONSULTING'], "marketing": ['METAADS', 'GOOGLEADS']}
     for row in rows:
         if row.destination_path == "expenses/cogs/manufacturing":
             groups["manufacturing"].append(row.supplier_code)
@@ -2028,8 +2107,16 @@ def _provider_groups(rows: tuple[ProviderCatalogRow, ...]) -> dict[str, list[str
             groups["logistics"].append(row.supplier_code)
         elif row.destination_path == "expenses/opex/administration":
             groups["administration"].append(row.supplier_code)
+        elif row.destination_path == "expenses/opex/amortization":
+            groups["amortization"].append(row.supplier_code)
+        elif row.destination_path == "expenses/opex/travel_expenses":
+            groups["travel_expenses"].append(row.supplier_code)
         elif row.destination_path == "expenses/opex/technology":
             groups["technology"].append(row.supplier_code)
+        elif row.destination_path == 'expenses/opex/marketing' and row.supplier_code not in groups['marketing']:
+            groups['marketing'].append(row.supplier_code)
+        elif row.destination_path == 'expenses/opex/staff' and row.supplier_code not in groups['staff']:
+            groups['staff'].append(row.supplier_code)
     return groups
 
 
@@ -2058,6 +2145,7 @@ def _should_exclude_sl_artlink_document(
 
 
 def _filter_periodified_documents(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = filter_shared_services_provisions(rows)
     periodified_roots = {
         invoice_number[: invoice_number.index("_PERIODIFICADA_")]
         for row in rows
@@ -2094,6 +2182,8 @@ def _add_navigation_links(
     administration_rows: list[int],
     administration_detail_rows: dict[int, list[int]],
     technology_rows: list[int],
+    travel_rows: list[int],
+    amortization_rows: list[int],
 ) -> None:
     sheet_links = {
         pos["shopify_header"]: "i-shopify-sl",
@@ -2109,6 +2199,8 @@ def _add_navigation_links(
         pos["staff_header"]: "g-expenses-sl",
         pos["administration_header"]: "g-expenses-sl",
         pos["technology_header"]: "g-expenses-sl",
+        pos["travel_expenses_header"]: "g-expenses-sl",
+        pos["amortization_header"]: "g-expenses-sl",
         pos["otros_gastos"]: "g-expenses-sl",
         pos["rappels_detail"]: "i-rappels-sl",
         pos["supplies_detail"]: "i-supplies-sl",
@@ -2120,7 +2212,7 @@ def _add_navigation_links(
         sheet_links[row] = "i-marketplaces-sl"
     for row in service_rows:
         sheet_links[row] = "i-services-sl"
-    for row in manufacturing_rows + logistics_rows + marketing_rows + marketing_meta_detail_rows + marketing_google_detail_rows + staff_rows + administration_rows + [detail_row for rows in administration_detail_rows.values() for detail_row in rows] + technology_rows:
+    for row in manufacturing_rows + logistics_rows + marketing_rows + marketing_meta_detail_rows + marketing_google_detail_rows + staff_rows + administration_rows + [detail_row for rows in administration_detail_rows.values() for detail_row in rows] + technology_rows + travel_rows + amortization_rows:
         sheet_links[row] = "g-expenses-sl"
     for row in payment_fee_rows:
         sheet_links[row] = "g-payment-fees-sl"

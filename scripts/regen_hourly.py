@@ -163,7 +163,7 @@ def main() -> None:
     now = datetime.now(tz=TIMEZONE)
     mes_yyyymm = now.strftime("%Y%m")
 
-    # Previous month (for consolidation during first 2 days of the month)
+    # Sales may only be recalculated through day 1 of the following month.
     if now.month == 1:
         prev_yyyymm = f"{now.year - 1}12"
     else:
@@ -190,17 +190,21 @@ def main() -> None:
         ("stock-detail/TGI",   f"{api_base}/supply/frame-stock-detail/sync?fabricante=TGI&mes_yyyymm={mes_yyyymm}", None),
         ("sales-reports",      f"{api_base}/jobs/sales-reports/run?period_yyyymm={mes_yyyymm}", None),
         ("payment-fee-detail", f"{api_base}/jobs/payment-fee-detail/run?period_yyyymm={mes_yyyymm}", None),
-        ("pyg",                f"{api_base}/jobs/pyg/run", None),
     ]
 
-    # During first 2 days of the month, also consolidate the previous month
+    # Cost documents can still arrive on day 2; sales have a stricter deadline.
     if consolidate_prev:
         steps += [
             (f"stock-detail/Proco [{prev_yyyymm}]", f"{api_base}/supply/frame-stock-detail/sync?fabricante=Proco&mes_yyyymm={prev_yyyymm}", None),
             (f"stock-detail/TGI [{prev_yyyymm}]",   f"{api_base}/supply/frame-stock-detail/sync?fabricante=TGI&mes_yyyymm={prev_yyyymm}", None),
-            (f"sales-reports [{prev_yyyymm}]",       f"{api_base}/jobs/sales-reports/run?period_yyyymm={prev_yyyymm}", None),
             (f"payment-fee-detail [{prev_yyyymm}]", f"{api_base}/jobs/payment-fee-detail/run?period_yyyymm={prev_yyyymm}", None),
         ]
+        if now.day == 1:
+            steps.append((f"sales-reports [{prev_yyyymm}]", f"{api_base}/jobs/sales-reports/run?period_yyyymm={prev_yyyymm}", None))
+
+    # Sales reports can repair monthly sales in the database. Publish the PYG
+    # only after every period has been refreshed, including the previous month.
+    steps.append(("pyg", f"{api_base}/jobs/pyg/run", None))
 
     started_at = datetime.now(tz=TIMEZONE)
     print(f"[hourly] === START {started_at.isoformat()} ===", flush=True)
@@ -210,7 +214,7 @@ def main() -> None:
     for step_name, url, payload in steps:
         t0 = time.monotonic()
         print(f"[hourly] >>> {step_name} ...", flush=True)
-        if step_name in {"sales-reports", "pyg"}:
+        if step_name.startswith("sales-reports") or step_name == "pyg":
             ok, detail = _post_with_retries(
                 url,
                 payload,

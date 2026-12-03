@@ -182,6 +182,23 @@ def _same_month_foreign_order_balance(
     if current_price_set and (
         current_shop != original_shop or current_presentment != original_presentment
     ):
+        # A negative, tax-free refund discrepancy can inflate current_total
+        # above the retained items/shipping. Remove that documented adjustment,
+        # but never subtract it again from an already zero/refunded balance.
+        if current_shop and raw.get("current_subtotal_price_set") is not None and raw.get("total_shipping_price_set") is not None:
+            retained = _money_set(raw, "current_subtotal_price_set", "presentment_money") + _money_set(raw, "total_shipping_price_set", "presentment_money")
+            excess = _round_money(current_presentment - retained)
+            for refund in raw.get("refunds") or []:
+                date = str(refund.get("processed_at") or refund.get("created_at") or "")
+                if date[:7].replace("-", "") != period:
+                    continue
+                for adjustment in refund.get("order_adjustments") or []:
+                    amount = _money_set(adjustment, "amount_set", "presentment_money")
+                    if (adjustment.get("kind") == "refund_discrepancy" and amount < 0
+                        and "pending" not in str(adjustment.get("reason") or "").lower()
+                        and abs(excess + amount) <= CENT
+                        and _money_set(adjustment, "tax_amount_set", "shop_money") == 0):
+                        return _round_money(current_shop + _money_set(adjustment, "amount_set", "shop_money"))
         return _round_money(current_shop)
 
     refund_shop = Decimal("0")
@@ -277,6 +294,11 @@ def normalize_sl_sales_detail_row(row: Mapping[str, Any]) -> dict[str, Any]:
         if original_shop_gross:
             tax = _round_money(original_shop_tax * gross / original_shop_gross)
             net = _round_money(gross - tax)
+        current_shop_gross = _money_set(raw, "current_total_price_set", "shop_money")
+        if (raw.get("current_total_tax_set") is not None
+            and current_shop_gross != original_shop_gross and gross != current_shop_gross):
+            tax = _money_set(raw, "current_total_tax_set", "shop_money")
+            net = _round_money(gross - tax)
     elif same_month_refund and source_currency == "EUR":
         refund_shop = _foreign_refund_in_shop_currency(normalized, raw)
         if refund_shop is not None:
@@ -290,7 +312,7 @@ def normalize_sl_sales_detail_row(row: Mapping[str, Any]) -> dict[str, Any]:
         # tax-inclusive consideration rather than the pre-refund Shopify tax.
         presentment_currency = str(raw.get("presentment_currency") or raw.get("currency") or "").upper()
         shop_currency = str(raw.get("currency") or "").upper()
-        if standard_rate and (refund_shop is not None or presentment_currency == shop_currency):
+        if standard_rate and (refund_shop is not None or (shop_currency and presentment_currency == shop_currency)):
             tax = _round_money(gross - gross / (Decimal("1") + standard_rate))
             net = _round_money(gross - tax)
 

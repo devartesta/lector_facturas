@@ -9,6 +9,11 @@ from urllib.request import Request, urlopen
 import json
 
 
+def is_file_read_only(metadata: dict[str, object]) -> bool:
+    """Respect Drive content locks in automated report replacement."""
+    return any(rule.get("readOnly") for rule in (metadata.get("contentRestrictions") or []))
+
+
 @dataclass(frozen=True)
 class GoogleOAuthConfig:
     client_id: str
@@ -60,7 +65,7 @@ class GoogleDriveClient:
     def get_file(self, file_id: str) -> dict[str, object]:
         return self._request_json(
             "GET",
-            f"https://www.googleapis.com/drive/v3/files/{file_id}?fields=id,name,mimeType,parents,webViewLink,webContentLink",
+            f"https://www.googleapis.com/drive/v3/files/{file_id}?fields=id,name,mimeType,parents,webViewLink,webContentLink,contentRestrictions&supportsAllDrives=true",
         )
 
     def list_folders(self, *, parent_id: str, name: str | None = None) -> list[dict[str, object]]:
@@ -112,7 +117,7 @@ class GoogleDriveClient:
         url = (
             "https://www.googleapis.com/drive/v3/files"
             f"?q={quote(query, safe='')}"
-            "&fields=files(id,name,parents,webViewLink,webContentLink,mimeType)"
+            "&fields=files(id,name,parents,webViewLink,webContentLink,mimeType,contentRestrictions)"
             "&pageSize=1000"
             "&supportsAllDrives=true"
             "&includeItemsFromAllDrives=true"
@@ -207,6 +212,8 @@ class GoogleDriveClient:
         )
 
     def trash_file(self, *, file_id: str) -> dict[str, object]:
+        if is_file_read_only(self.get_file(file_id)):
+            raise RuntimeError(f"Drive file {file_id} is read-only and cannot be trashed by automation.")
         return self._request_json(
             "PATCH",
             f"https://www.googleapis.com/drive/v3/files/{file_id}?fields=id,name,trashed&supportsAllDrives=true",

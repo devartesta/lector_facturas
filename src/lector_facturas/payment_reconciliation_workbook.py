@@ -162,6 +162,23 @@ def build_reconciliation_workbook(
     _add_bank_transfer_sheet(wb, report, month_label, existing_payments=existing_payments, existing_comments=existing_comments)
     _add_chargeback_sheet(wb, report, month_label, existing_comments=existing_comments)
     _add_gift_card_sheet(wb, report, month_label)
+    if report.exchange_operations:
+        ws = wb.create_sheet("REVER operations")
+        ws.append([f"REVER economic operations - {month_label} - {report.company_code}"])
+        ws.append(["Original and replacement orders are reconciled together. Payment principal excludes fees; disputes remain in the chargeback sheet."])
+        ws.append(["Linked orders", "Accounting gross", "Payout gross", "Difference", "Result"])
+        for operation in report.exchange_operations:
+            ws.append([", ".join(operation["orders"]), float(operation["accounting_gross"]),
+                       float(operation["payout_gross"]), float(operation["difference"]),
+                       "Matched" if abs(operation["difference"]) <= Decimal("0.01") else "Review"])
+        ws.column_dimensions["A"].width = 52
+        for col in ["B", "C", "D", "E"]:
+            ws.column_dimensions[col].width = 20
+        for row in ws.iter_rows(min_row=3):
+            for cell in row:
+                cell.font = BOLD if cell.row == 3 else NORMAL
+                if cell.row > 3 and cell.column in [2, 3, 4]:
+                    cell.number_format = MONEY_FMT
 
     buf = BytesIO()
     wb.save(buf)

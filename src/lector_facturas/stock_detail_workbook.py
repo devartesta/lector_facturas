@@ -370,9 +370,21 @@ def _build_wb(bundle: StockDetailBundle) -> Workbook:
             ("Consumption (net)",   m.get("consumed_units", 0),  m.get("consumed_value",  Decimal("0"))),
             ("Closing stock",       m.get("closing_units", 0),   m.get("closing_value",   Decimal("0"))),
         ]
-        for i, (label, units, value) in enumerate(summary_rows):
+        balance_adjustment = (
+            Decimal(str(m.get("closing_value", 0)))
+            - Decimal(str(m.get("opening_value", 0)))
+            - Decimal(str(m.get("purchased_value", 0)))
+            + Decimal(str(m.get("consumed_value", 0)))
+        )
+        unit_adjustment = (
+            int(m.get("closing_units", 0)) - int(m.get("opening_units", 0))
+            - int(m.get("purchased_units", 0)) + int(m.get("consumed_units", 0))
+        )
+        if balance_adjustment or unit_adjustment:
+            summary_rows.insert(3, ("Balance adj.", unit_adjustment, balance_adjustment))
+        for label, units, value in summary_rows:
             ws.row_dimensions[row].height = ROW_H
-            is_closing = i == 3
+            is_closing = label == "Closing stock"
             for col, v in enumerate([label, units, Decimal(str(value))], 1):
                 c = ws.cell(row=row, column=col, value=v)
                 if is_closing:
@@ -384,6 +396,11 @@ def _build_wb(bundle: StockDetailBundle) -> Workbook:
                     c.number_format = INT_FMT
                 elif col == 3:
                     c.number_format = MONEY_FMT
+            row += 1
+
+        if balance_adjustment or unit_adjustment:
+            ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=9)
+            ws.cell(row=row, column=1, value="Balance reconciliation only: SKU WAC and consumption are unchanged.")
             row += 1
 
     ws.freeze_panes = "A5"

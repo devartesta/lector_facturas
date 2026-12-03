@@ -30,6 +30,7 @@ TEMPLATES: dict[str, dict[str, object]] = {
                 "staff": {},
                 "administration": {},
                 "technology": {},
+                "travel_expenses": {},
                 "amortization": {},
             },
             "other": {

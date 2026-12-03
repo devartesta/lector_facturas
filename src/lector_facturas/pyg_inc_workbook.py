@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover
     dict_row = None
 
 from lector_facturas.fx_rates import EcbFxService, FxRateAuditRow
+from lector_facturas.shared_services_provisions import filter_shared_services_provisions
 from lector_facturas.pyg_daily_sales import (
     SHOPIFY_COUNTRY_DAILY_AVERAGE_LABEL,
     SHOPIFY_DAILY_AVERAGE_LABEL,
@@ -147,24 +148,12 @@ def collect_pyg_inc_data(*, year: int, database_url: str | None) -> PygIncDataBu
     if not database_url or psycopg is None:
         return PygIncDataBundle(year=year, generated_at=datetime.now(UTC), sales_rows=(), expense_rows=(), payment_fee_rows=(), provider_catalog_rows=())
 
+    from lector_facturas.sales_month_close import preserve_closed_sales_year
+    preserve_closed_sales_year(database_url=database_url, company="INC", year=year)
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
-        sales = conn.execute(
-            """
-            SELECT
-                order_month_yyyymm,
-                shipping_country_code,
-                payment_currency,
-                SUM(net) AS amount_net
-            FROM finance.ventas_pyg
-            WHERE order_month_yyyymm LIKE %(period)s
-              AND payment_currency = 'USD'
-              AND shipping_country_code = 'US'
-              AND COALESCE(is_hannun_tag, 0) = 0
-            GROUP BY order_month_yyyymm, shipping_country_code, payment_currency
-            ORDER BY order_month_yyyymm
-            """,
-            {"period": f"{year}%"},
-        ).fetchall()
+        from lector_facturas.inc_sales_accounting import collect_inc_sales_totals
+
+        sales = collect_inc_sales_totals(conn, year)
         docs = conn.execute(
             """
             SELECT
@@ -1071,6 +1060,7 @@ def _document_cost_amount(row: dict[str, Any], *, supplier_code: str) -> Decimal
 
 
 def _filter_periodified_documents(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = filter_shared_services_provisions(rows)
     periodified_roots = {
         invoice_number[: invoice_number.index("_PERIODIFICADA_")]
         for row in rows

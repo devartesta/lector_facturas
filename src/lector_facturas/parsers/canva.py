@@ -73,7 +73,7 @@ def parse_canva_pdf(path: Path) -> CanvaInvoice:
 
 
 def parse_canva_text(text: str, *, original_filename: str) -> CanvaInvoice:
-    normalized = text.replace("\xa0", " ").replace("\r", "")
+    normalized = " ".join(text.replace("\xa0", " ").split())
     invoice_number = _extract(normalized, r"Nro\. de factura\s+([0-9-]+)")
     invoice_date = _parse_spanish_date(_extract(normalized, r"Fecha\s+de factura\s+([0-9]{1,2} de [A-Za-záéíóú]+ de [0-9]{4})"))
     gross_amount = _parse_decimal(_extract(normalized, r"Importe\s+total\s+([0-9.,]+)\s*€"))

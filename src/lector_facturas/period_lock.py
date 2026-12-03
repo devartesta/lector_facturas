@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 from typing import Any
 
@@ -26,6 +27,25 @@ except ImportError:  # pragma: no cover
 
 LOCK_TABLE = "finance.sales_period_freezes"
 SCHEMA_LOCK_NAME = "finance.sales_period_freezes.schema"
+
+
+def is_sales_period_closed(period: str, *, now: datetime | None = None) -> bool:
+    """Sales close after day 1 of the following month, in Europe/Madrid."""
+    if len(period) != 6 or not period.isdigit():
+        raise ValueError("period must be YYYYMM")
+    year, month = int(period[:4]), int(period[4:])
+    date(year, month, 1)  # Validate the actual calendar month.
+    madrid = ZoneInfo("Europe/Madrid")
+    next_month = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=madrid)
+    current = now or datetime.now(madrid)
+    if current.tzinfo is None:
+        raise ValueError("now must include a timezone")
+    return current >= next_month + timedelta(days=1)
+
+
+def assert_sales_period_open(period: str, *, now: datetime | None = None) -> None:
+    if is_sales_period_closed(period, now=now):
+        raise ValueError(f"Sales period {period} is closed after day 1 at 23:59 Europe/Madrid")
 
 
 def _ensure_period_lock_store(conn: Any) -> None:

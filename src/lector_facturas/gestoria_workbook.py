@@ -140,6 +140,7 @@ class GestoriaReportData:
     detalle_rows: list[dict]   # raw rows from DB (filtered by currency)
     fees_by_order: dict[str, Decimal]   # order_name → Shopify payout fee (INC only, else {})
     monthly_total_fee: Decimal          # SUM(total_cost_amount) from payment_fee_monthly_summary (INC only, else 0)
+    accounting_source: str = ""
 
 
 def _validate_refund_tax_sync(
@@ -164,9 +165,10 @@ def _validate_refund_tax_sync(
             r.order_id,
             ROUND(
               SUM(
+                COALESCE((to_jsonb(r)->>'tax_presentment_sum')::numeric,
                 CASE
                   WHEN COALESCE(
-                    r.tax_rate,
+                    (to_jsonb(r)->>'tax_rate')::numeric,
                     (
                       SELECT (tl->>'rate')::numeric
                       FROM jsonb_array_elements(jo.raw_json->'tax_lines') tl
@@ -175,7 +177,7 @@ def _validate_refund_tax_sync(
                   ) IS NOT NULL
                   THEN r.amount_presentment - r.amount_presentment / (
                     1 + COALESCE(
-                      r.tax_rate,
+                      (to_jsonb(r)->>'tax_rate')::numeric,
                       (
                         SELECT (tl->>'rate')::numeric
                         FROM jsonb_array_elements(jo.raw_json->'tax_lines') tl
@@ -184,7 +186,7 @@ def _validate_refund_tax_sync(
                     )
                   )
                   ELSE 0
-                END
+                END)
               ),
               2
             ) AS refund_tax_presentment
@@ -286,6 +288,9 @@ def collect_gestoria_data(
 
     resumen_table = f"finance.informe_vat_gestorias_resumen_{period_yyyymm}"
     detalle_table = f"finance.informe_vat_gestorias_detalle_{period_yyyymm}"
+    accounting_source = ""
+    from lector_facturas.sales_month_close import preserve_closed_sales_period
+    preserve_closed_sales_period(database_url=database_url, company=company_code.upper(), period=period_yyyymm)
 
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         frozen = get_period_freeze(
@@ -293,11 +298,20 @@ def collect_gestoria_data(
             company_code=company_code.upper(),
             period_yyyymm=period_yyyymm,
         )
-        if frozen and company_code.upper() == "SL":
+        accounting_detail = None
+        if company_code.upper() == "LTD" and not frozen:
+            from lector_facturas.ltd_sales_accounting import collect_ltd_accounting_detail
+
+            accounting_detail = collect_ltd_accounting_detail(conn, period=period_yyyymm)
+        if frozen:
             # A frozen month is deliberately independent of live Shopify and
             # VAT tables. This is the canonical detail for every sales report.
             detalle_rows = [dict(row) for row in frozen["detail_rows"]]
             resumen_rows = _build_summary_from_detail(detalle_rows)
+        elif accounting_detail is not None:
+            detalle_rows = accounting_detail
+            resumen_rows = _build_summary_from_detail(detalle_rows)
+            accounting_source = "finance.pyg_ltd_sales_detail (same accounting basis as PYG)"
         else:
             # SL rows are normalized from the underlying Shopify JSON below.
             # The source partition can temporarily contain presentment-currency
@@ -322,6 +336,9 @@ def collect_gestoria_data(
                 (currency,),
             ).fetchall()
 
+            from lector_facturas.inc_sales_accounting import payout_backed_sales_detail_sql
+
+            detail_source = payout_backed_sales_detail_sql(period_yyyymm, company_code.upper())
             detalle_rows = conn.execute(
                 f"""
                 SELECT
@@ -350,17 +367,13 @@ def collect_gestoria_data(
                     v.same_month_refund_yyyymm AS _same_month_refund_yyyymm,
                     v.same_month_refund_amount_presentment AS _same_month_refund_amount_presentment,
                     v.gross_presentment_original AS _gross_presentment_original
-                FROM {detalle_table} d
+                FROM ({detail_source}) d
                 LEFT JOIN shopify.ventas_{period_yyyymm} v
                   ON d.order_name = v.order_name
                 LEFT JOIN shopify.json_orders j
                   ON j.raw_json ->> 'name' = d.order_name
                 WHERE d.is_hannun_tag = 0
-                  AND (
-                        COALESCE(d.is_rever_tag, 0) = 0
-                        OR COALESCE(d.payment_gateway_names, '[]'::jsonb)
-                           @> '["shopify_payments"]'::jsonb
-                      )
+                  AND COALESCE(j.raw_json ->> 'test', 'false') <> 'true'
                   AND (
                         (%s = 'SL' AND COALESCE(d.shipping_country_code, 'XX') NOT IN ('GB', 'US'))
                         OR (%s <> 'SL' AND d.payment_currency = %s)
@@ -371,6 +384,13 @@ def collect_gestoria_data(
             ).fetchall()
 
             detalle_rows = [dict(row) for row in detalle_rows]
+            if company_code.upper() == "LTD":
+                resumen_rows = _build_summary_from_detail(detalle_rows)
+            if company_code.upper() == "INC":
+                from lector_facturas.inc_sales_accounting import inc_sales_detail_sql
+
+                detalle_rows = [dict(row) for row in conn.execute(inc_sales_detail_sql(period_yyyymm)).fetchall()]
+                resumen_rows = _build_summary_from_detail(detalle_rows)
             if company_code.upper() == "SL":
                 detalle_rows = [
                     normalize_sl_sales_detail_row(row)
@@ -422,6 +442,7 @@ def collect_gestoria_data(
         detalle_rows=detalle_rows,
         fees_by_order=fees_by_order,
         monthly_total_fee=monthly_total_fee,
+        accounting_source=accounting_source,
     )
 
 
@@ -574,7 +595,7 @@ def _add_summary_sheet(wb: Workbook, data: GestoriaReportData, month_label: str)
     _cell(
         row, 1,
         f"Breakdown by country and VAT rate. "
-        f"Source: finance.informe_vat_gestorias_resumen_{period}. "
+        f"Source: {data.accounting_source or f'finance.informe_vat_gestorias_resumen_{period}'}. "
         f"Aggregated by country × VAT rate. "
         f"⚠ = Shopify rate differs from theoretical. Hannun orders excluded.",
         font=ITALIC_GREY,
@@ -743,6 +764,7 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
     ws = wb.create_sheet("Detail")
 
     has_fees = data.region == "US"
+    has_accounting_notes = any(r.get("_accounting_note") for r in data.detalle_rows)
 
     # Column widths — base 14 columns; add one fee column (12) for INC after Net
     base_widths = [12, 16, 7, 8, 10, 10, 10, 14, 14, 14, 12, 22, 8, 8]
@@ -751,6 +773,8 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
         col_widths = base_widths[:10] + [12] + base_widths[10:]
     else:
         col_widths = base_widths
+    if has_accounting_notes:
+        col_widths = col_widths + [70]
     for idx, w in enumerate(col_widths, 1):
         ws.column_dimensions[get_column_letter(idx)].width = w
 
@@ -793,7 +817,7 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
     _cell(
         row, 1,
         f"Order detail for {period}. "
-        f"Source: finance.informe_vat_gestorias_detalle_{period}. "
+        f"Source: {data.accounting_source or f'finance.informe_vat_gestorias_detalle_{period}'}. "
         f"Yellow rows: |descuadre| > 0.01. Hannun orders excluded.",
         font=ITALIC_GREY,
         align=LEFT_WRAP,
@@ -842,6 +866,8 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
         "Hannun",
         "Rever",
     ]
+    if has_accounting_notes:
+        col_headers.append("Accounting note")
     for col, hdr in enumerate(col_headers, 1):
         _cell(row, col, hdr, font=BOLD, fill=COL_HDR_FILL, align=CENTER)
     row += 1
@@ -931,6 +957,11 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
         _cell(row, COL_GW,  gateways,    font=NORMAL, fill=fill, align=LEFT)
         _cell(row, COL_HAN, hannun_flag, font=NORMAL, fill=fill, align=CENTER)
         _cell(row, COL_REV, rever_flag,  font=NORMAL, fill=fill, align=CENTER)
+        if has_accounting_notes:
+            note = r.get("_accounting_note") or ""
+            _cell(row, NCOLS, note, font=NORMAL, fill=fill, align=LEFT_WRAP)
+            if note:
+                _sh(row, 48)
         row += 1
 
         tot_gross += gross
@@ -957,3 +988,5 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
     # Fill remaining cols
     for col in [COL_GW, COL_HAN, COL_REV]:
         _cell(row, col, None, font=BOLD, fill=TOTAL_FILL, align=CENTER)
+    if has_accounting_notes:
+        _cell(row, NCOLS, None, font=BOLD, fill=TOTAL_FILL, align=CENTER)

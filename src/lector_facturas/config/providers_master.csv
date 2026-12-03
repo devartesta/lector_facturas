@@ -24,12 +24,14 @@ company,current_folder,provider_name,supplier_code,destination_path,notes,sender
 "ARTESTA STORE, S.L.","Maisons du Monde","MAISONS DU MONDE FRANCE SAS",MAISONS,income/sales/marketplaces,Marketplace commissions and subscription invoices shown as negative marketplace revenue,no-reply-mirakl-sender@maisonsdumonde.com
 "ARTESTA STORE, S.L.","mas movil","XFERA MOVILES, S.A.U.",MASMOVIL,expenses/opex/technology,,
 "ARTESTA STORE, S.L.",Meta,META PLATFORMS IRELAND LIMITED,METAADS,expenses/opex/marketing,,
+"ARTESTA STORE, S.L.",Meta WhatsApp,META PLATFORMS IRELAND LIMITED,METAWHATSAPP,expenses/opex/technology,WhatsApp Business billing; separate from Meta Ads,
 "ARTESTA STORE, S.L.",MICROSOFT,MICROSOFT IBERICA S.R.L.,MICROSOFT,expenses/opex/technology,,
 "ARTESTA STORE, S.L.","NODA Asesores","ASESORIA FISCAL NODA Y ASOCIADOS, S.L.",NODA,expenses/opex/administration,,
 "ARTESTA STORE, S.L.","Notarios Monte Esquinza","NOTARIOS MONTE ESQUINZA 6 CB",NOTARIOSMONTESQUINZA,expenses/opex/administration,Notary and registry invoices,
 "ARTESTA STORE, S.L.",PHOENIX,"PHOENIX MAINTENANCE SL",PHOENIX,expenses/opex/administration,Office cleaning services,info@equipdeservei.com
 "ARTESTA STORE, S.L.",Pressing,"PRESSING IMPRESSIO DIGITAL, S.A.",PRESSING,expenses/cogs/manufacturing,,
-"ARTESTA STORE, S.L.",ProductHERO,PRODUCTHERO,PRODUCTHERO,expenses/opex/technology,,
+"ARTESTA STORE, S.L.",Channable,CHANNABLE,CHANNABLE,expenses/opex/technology,Formerly Producthero; preserve original fiscal issuers,producthero;channable
+"ARTESTA STORE, S.L.",Artlist,ARTLIST UK LTD,ARTLIST,expenses/opex/technology,AI and creative software subscription,artlist
 "ARTESTA STORE, S.L.",RAILWAY,RAILWAY CORPORATION,RAILWAY,expenses/opex/technology,,
 "ARTESTA STORE, S.L.",QHANDS,QHANDS,QHANDS,income/shared-services,Outgoing CNC rental invoice,
 "ARTESTA STORE, S.L.",TOASTY,TOASTY,TOASTY,income/sales/marketplaces,Outgoing partner invoice,
@@ -48,6 +50,7 @@ company,current_folder,provider_name,supplier_code,destination_path,notes,sender
 "ARTESTA STORE, S.L.",UPS,UPS,UPS,expenses/cogs/logistics,,"[\"rechnungswesen@ups.com\", \"defcr@ups.com\", \"importinfo@ups.com\"]"
 "ARTESTA STORE, S.L.",Vitaly,"VITALY HEALTH SERVICES, S.L.",VITALY,expenses/opex/administration,Annual prevention and occupational health service,
 "ARTESTA STORE, S.L.",YUMA,YUMA AI,YUMAAI,expenses/opex/technology,,
+"ARTESTA STORE, S.L.",JEV,JEV,JEV,expenses/opex/technology,,
 "ARTESTA STORES (UK) LTD",Proco,PRECISION PRINTING CO. LTD,PROCO,expenses/cogs/manufacturing-logistics,Trading name PROCO,enquiries@precisionproco.co.uk
 "ARTESTA STORES (UK) LTD",Artlink,ART LINK BALTIC OU,ARTLINK,expenses/cogs/manufacturing,Frame purchases and related freight are treated as manufacturing,anu@artlink.ee
 "ARTESTA STORES (UK) LTD","port clearence",PORT CLEARANCE SERVICES LTD,PORTCLEARANCE,expenses/cogs/manufacturing,Import customs and clearance for frame purchases,
@@ -63,3 +66,17 @@ company,current_folder,provider_name,supplier_code,destination_path,notes,sender
 "ARTESTA INC",TGI,TODAY'S GRAPHICS INC,TGI,expenses/cogs/manufacturing-logistics,,
 "ARTESTA INC",tgi,TODAY'S GRAPHICS INC,TGI,expenses/cogs/manufacturing-logistics,,
 "ARTESTA INC",HANNUN,"ARTESTA STORE, S.L.",SHAREDSERVICESSL,expenses/opex/shared-services,Intercompany shared services,
+"ARTESTA STORE, S.L.",RESEND,RESEND,RESEND,expenses/opex/technology,Classification authorized by Adria 2026-11-04,invoice+statements@invoicing.resend.com
+"ARTESTA STORE, S.L.",GVW,GvW Graf von Westphalen Rechtsanwaelte Steuerberater Partnerschaft mbB,GVW,expenses/opex/administration,Legal and German VAT advisory,N.Roesner@gvw.com;P.Hamann@gvw.com;b.mertgen@gvw.com
+"ARTESTA STORE, S.L.",FLOWINCONTEXT,Maria Macarena Ferreira Cortes - Flow In Context Academy,FLOWINCONTEXT,expenses/opex/administration,English training - Administration classification authorized by Adria 2026-11-20,maca@flowincontext.academy
+"ARTESTA STORE, S.L.",KIWI,Kiwi.com s.r.o.,KIWI,expenses/opex/travel_expenses,Travel & Expenses,tickets@kiwi.com
+"ARTESTA STORE, S.L.",AMAZON,AMAZON,AMAZON,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
+"ARTESTA STORE, S.L.",BOUTIQUE DEL TABLERO,BOUTIQUE DEL TABLERO,BOUTIQUETABLERO,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
+"ARTESTA STORE, S.L.",CREATE,CREATE,CREATE,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
+"ARTESTA STORE, S.L.",IKEA,IKEA,IKEA,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
+"ARTESTA STORE, S.L.",MEDIAMARKT,MEDIAMARKT,MEDIAMARKT,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
+"ARTESTA STORE, S.L.",PCCOMPONENTES,PCCOMPONENTES,PCCOMPONENTES,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
+"ARTESTA STORE, S.L.",SKLUM,SKLUM,SKLUM,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
+"ARTESTA STORE, S.L.",SWEEEK,SWEEEK,SWEEEK,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
+"ARTESTA STORE, S.L.",THE MASIE,THE MASIE,THEMASIE,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
+"ARTESTA STORE, S.L.",TUTROCITO,TUTROCITO,TUTROCITO,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,

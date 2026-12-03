@@ -122,11 +122,11 @@ def parse_rever_invoice_text(text: str, *, original_filename: str) -> ReverDocum
         vat_amount = Decimal("0")
         gross_amount = net_amount
         vat_percent = Decimal("0")
-        # Suplidos invoices are issued in the following month; period = month before invoice date
+        # REVER accounting period is the issue month; service dates are reference only.
         from datetime import timedelta
         first_of_invoice_month = invoice_date.replace(day=1)
         last_of_prev_month = first_of_invoice_month - timedelta(days=1)
-        period_yyyymm = last_of_prev_month.strftime("%Y%m")
+        period_yyyymm = invoice_date.strftime("%Y%m")
         if billing_period_start == invoice_date:  # no period parsed — use previous month
             billing_period_start = last_of_prev_month.replace(day=1)
             billing_period_end = last_of_prev_month

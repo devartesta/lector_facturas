@@ -101,6 +101,15 @@ def parse_google_ads_text(text: str, *, original_filename: str) -> list[Marketin
     total_amount = _extract_google_total_amount(normalized)
     fee_map = _extract_google_fee_map(normalized)
     line_totals = _extract_google_line_totals(normalized)
+    # Some PDFs extract the invalid-activity amounts before their descriptions.
+    credits = re.findall(r"^\s*(-[0-9.]+,\d{2})\s*$", normalized, flags=re.MULTILINE)
+    campaigns = re.findall(r"Actividad no valida.*?nombre de la campana:\s*([^\n]+)", normalized, flags=re.DOTALL)
+    if campaigns:
+        if len(credits) != len(campaigns):
+            raise ValueError("Google Ads invalid-activity credits require review: amounts/descriptions do not match")
+        for amount, campaign in zip(credits, campaigns):
+            division = _classify_campaign_region(campaign)
+            line_totals[division] = _quantize(line_totals[division] + _parse_decimal_es(amount))
     line_sum = _quantize(sum(line_totals.values(), Decimal("0.00")))
     fee_sum = _quantize(sum(fee_map.values(), Decimal("0.00")))
     residual = _quantize(total_amount - line_sum - fee_sum)
@@ -231,14 +240,14 @@ def _build_division_rows(
 def _extract_google_fee_map(text: str) -> dict[str, Decimal]:
     mapping = {
         "eu": [
-            r"Impuesto sobre servicios digitales de Austria \*\s*([0-9.]+,\d{2})",
-            r"Coste de operaciones normativo de Turquia \*\s*([0-9.]+,\d{2})",
-            r"Coste de operaciones normativo de Espana \*\s*([0-9.]+,\d{2})",
-            r"Coste de operaciones normativo de Francia \*\s*([0-9.]+,\d{2})",
-            r"Coste de operaciones normativo de Italia \*\s*([0-9.]+,\d{2})",
+            r"Impuesto sobre servicios digitales de Austria(?: \*)?\s*([0-9.]+,\d{2})",
+            r"Coste de operaciones normativo de Turquia(?: \*)?\s*([0-9.]+,\d{2})",
+            r"Coste de operaciones normativo de Espana(?: \*)?\s*([0-9.]+,\d{2})",
+            r"Coste de operaciones normativo de Francia(?: \*)?\s*([0-9.]+,\d{2})",
+            r"Coste de operaciones normativo de Italia(?: \*)?\s*([0-9.]+,\d{2})",
         ],
         "uk": [
-            r"Impuesto sobre servicios digitales del Reino Unido \*\s*([0-9.]+,\d{2})",
+            r"Impuesto sobre servicios digitales del Reino Unido(?: \*)?\s*([0-9.]+,\d{2})",
         ],
     }
     result = {"uk": Decimal("0.00"), "us": Decimal("0.00"), "eu": Decimal("0.00")}

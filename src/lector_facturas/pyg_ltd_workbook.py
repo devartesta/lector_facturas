@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover
     dict_row = None
 
 from lector_facturas.fx_rates import EcbFxService, FxRateAuditRow
+from lector_facturas.shared_services_provisions import filter_shared_services_provisions
 from lector_facturas.pyg_daily_sales import (
     SHOPIFY_COUNTRY_DAILY_AVERAGE_LABEL,
     SHOPIFY_DAILY_AVERAGE_LABEL,
@@ -133,6 +134,8 @@ class PygLtdDataBundle:
     frame_consumed_by_period: dict[str, Decimal] = field(default_factory=dict)
     frame_opening_by_period: dict[str, Decimal] = field(default_factory=dict)
     frame_closing_by_period: dict[str, Decimal] = field(default_factory=dict)
+    otros_ingresos_eur_by_period: dict[str, Decimal] = field(default_factory=dict)
+    diferencias_divisas_eur_by_period: dict[str, Decimal] = field(default_factory=dict)
 
 
 def default_output_path(root: Path, year: int) -> Path:
@@ -143,19 +146,52 @@ def month_keys(year: int) -> list[str]:
     return [f"{year}{month:02d}" for month in range(1, 13)]
 
 
+def _manual_adjustment_amounts(rows, fx_service):
+    """Explicit-currency adjustments have separate native and EUR representations.
+
+    Unmarked historical entries retain their legacy interpretation.
+    """
+    native, eur = {}, {}
+    for row in rows:
+        period, amount = str(row["period_yyyymm"]), _decimal(row["amount_eur"])
+        currency = row.get("currency_code")
+        if currency:
+            native[period] = fx_service.convert(amount=amount, source_currency=currency,
+                reporting_currency=REPORTING_CURRENCY, yyyymm=period)[0].amount_reporting
+            eur[period] = fx_service.convert(amount=amount, source_currency=currency,
+                reporting_currency="EUR", yyyymm=period)[0].amount_reporting
+        else:
+            native[period] = amount
+    return native, eur
+
+
 def collect_pyg_ltd_data(*, year: int, database_url: str | None) -> PygLtdDataBundle:
     if not database_url or psycopg is None:
         return PygLtdDataBundle(year=year, generated_at=datetime.now(UTC), sales_rows=(), expense_rows=(), payment_fee_rows=(), provider_catalog_rows=())
 
+    from lector_facturas.sales_month_close import preserve_closed_sales_year
+    preserve_closed_sales_year(database_url=database_url, company="LTD", year=year)
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
+        accounting_view = conn.execute(
+            "SELECT to_regclass('finance.pyg_ltd_sales') AS name"
+        ).fetchone()
+        sales_source = "finance.pyg_ltd_sales" if accounting_view and accounting_view["name"] else "finance.ventas_pyg"
+        if sales_source == "finance.pyg_ltd_sales":
+            invalid = conn.execute(
+                """SELECT a.original_order_id FROM finance.ltd_exchange_accounting a
+                   LEFT JOIN finance.ltd_exchange_operations e USING (original_order_id)
+                   WHERE e.original_order_id IS NULL"""
+            ).fetchall()
+            if invalid:
+                raise RuntimeError(f"Reviewed LTD exchanges need reconciliation of Shopify balances/refunds: {invalid}")
         sales = conn.execute(
-            """
+            f"""
             SELECT
                 order_month_yyyymm,
                 shipping_country_code,
                 payment_currency,
                 SUM(net) AS amount_net
-            FROM finance.ventas_pyg
+            FROM {sales_source}
             WHERE order_month_yyyymm LIKE %(period)s
               AND payment_currency = 'GBP'
               AND shipping_country_code = 'GB'
@@ -216,8 +252,8 @@ def collect_pyg_ltd_data(*, year: int, database_url: str | None) -> PygLtdDataBu
         ).fetchall()
         otros_ingresos = conn.execute(
             """
-            SELECT period_yyyymm, amount_eur
-            FROM invoices.otros_ingresos
+            SELECT period_yyyymm, amount_eur, to_jsonb(t)->>'currency_code' AS currency_code
+            FROM invoices.otros_ingresos t
             WHERE company_code = %(company)s AND period_yyyymm LIKE %(period)s
             ORDER BY period_yyyymm
             """,
@@ -225,8 +261,8 @@ def collect_pyg_ltd_data(*, year: int, database_url: str | None) -> PygLtdDataBu
         ).fetchall()
         diferencias_divisas = conn.execute(
             """
-            SELECT period_yyyymm, amount_eur
-            FROM invoices.diferencias_divisas
+            SELECT period_yyyymm, amount_eur, to_jsonb(t)->>'currency_code' AS currency_code
+            FROM invoices.diferencias_divisas t
             WHERE company_code = %(company)s AND period_yyyymm LIKE %(period)s
             ORDER BY period_yyyymm
             """,
@@ -250,7 +286,7 @@ def collect_pyg_ltd_data(*, year: int, database_url: str | None) -> PygLtdDataBu
             detail=str(row["shipping_country_code"] or "GB"),
             amount_net=_decimal(row["amount_net"]),
             currency=str(row["payment_currency"] or "GBP"),
-            source="finance.ventas_pyg",
+            source=sales_source,
         )
         for row in sales
     )
@@ -319,8 +355,8 @@ def collect_pyg_ltd_data(*, year: int, database_url: str | None) -> PygLtdDataBu
         for row in suppliers
     )
     fx_service = EcbFxService()
-    otros_ingresos_by_period = {str(row["period_yyyymm"]): _decimal(row["amount_eur"]) for row in otros_ingresos}
-    diferencias_divisas_by_period = {str(row["period_yyyymm"]): _decimal(row["amount_eur"]) for row in diferencias_divisas}
+    otros_ingresos_by_period, otros_ingresos_eur_by_period = _manual_adjustment_amounts(otros_ingresos, fx_service)
+    diferencias_divisas_by_period, diferencias_divisas_eur_by_period = _manual_adjustment_amounts(diferencias_divisas, fx_service)
     royalties_eur_by_period = {str(row["period_yyyymm"]): _decimal(row["gross_amount"]) for row in royalties_scope}
     royalties_by_period = {
         yyyymm: fx_service.convert(
@@ -347,6 +383,8 @@ def collect_pyg_ltd_data(*, year: int, database_url: str | None) -> PygLtdDataBu
         provider_catalog_rows=provider_rows,
         otros_ingresos_by_period=otros_ingresos_by_period,
         diferencias_divisas_by_period=diferencias_divisas_by_period,
+        otros_ingresos_eur_by_period=otros_ingresos_eur_by_period,
+        diferencias_divisas_eur_by_period=diferencias_divisas_eur_by_period,
         royalties_by_period=royalties_by_period,
         royalties_eur_by_period=royalties_eur_by_period,
         frame_consumed_by_period=frame_consumed_by_period,
@@ -1055,6 +1093,7 @@ def _map_expense_subcategory(*, supplier_code: str, division_invoice: str, suppl
 
 
 def _filter_periodified_documents(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = filter_shared_services_provisions(rows)
     periodified_roots = {
         invoice_number[: invoice_number.index("_PERIODIFICADA_")]
         for row in rows

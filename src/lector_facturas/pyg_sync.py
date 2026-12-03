@@ -5,7 +5,7 @@ from pathlib import Path
 
 from lector_facturas.api.store import ReviewStore
 from lector_facturas.pyg_consolidated_workbook import build_pyg_consolidated_workbook, collect_pyg_consolidated_data, default_output_path as default_output_path_consolidated
-from lector_facturas.google_drive import GoogleDriveClient
+from lector_facturas.google_drive import GoogleDriveClient, is_file_read_only
 from lector_facturas.pyg_inc_workbook import build_pyg_inc_workbook, collect_pyg_inc_data, default_output_path as default_output_path_inc
 from lector_facturas.pyg_ltd_workbook import build_pyg_ltd_workbook, collect_pyg_ltd_data, default_output_path as default_output_path_ltd
 from lector_facturas.pyg_sl_workbook import build_pyg_sl_workbook, collect_pyg_sl_data, default_output_path
@@ -16,7 +16,44 @@ from lector_facturas.payment_reconciliation import build_reconciliation
 from lector_facturas.payment_reconciliation_workbook import build_reconciliation_workbook
 from lector_facturas.folder_structure import ENTITY_ALIASES
 from lector_facturas.supply_stock import refresh_frame_consumption_month
-from lector_facturas.period_lock import get_period_freeze
+from lector_facturas.period_lock import get_period_freeze, is_sales_period_closed
+
+
+def _audited_sales_report_unchanged(previous: bytes, generated: bytes) -> bool:
+    """Keep a reviewed workbook when regeneration only changes its timestamp.
+
+    A changed accounting or payment cell still requires normal regeneration.
+    Compare formulas as well as values; cached formula results are irrelevant.
+    """
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    old = load_workbook(BytesIO(previous), read_only=True, data_only=False)
+    new = None
+    try:
+        audit_tabs = {"Cuadre", "Casos cuadre"}
+        if not audit_tabs.issubset(old.sheetnames):
+            return False
+        new = load_workbook(BytesIO(generated), read_only=True, data_only=False)
+        originals = [name for name in old.sheetnames if name not in audit_tabs]
+        if originals != new.sheetnames:
+            return False
+
+        def contents(sheet):
+            return [
+                (r, c, value)
+                for r, row in enumerate(sheet.values, 1)
+                for c, value in enumerate(row, 1)
+                if value is not None
+                and not (r == 1 and c == 1 and isinstance(value, str)
+                         and ("Generated:" in value or "Generado:" in value))
+            ]
+
+        return all(contents(old[name]) == contents(new[name]) for name in originals)
+    finally:
+        old.close()
+        if new is not None:
+            new.close()
 
 
 @dataclass(frozen=True)
@@ -503,14 +540,6 @@ def sync_payment_reconciliation_to_drive(
 
         clear_pyg_snapshot_cache()
 
-    shopify_config = settings.to_shopify_config() if settings.shopify_ready else None
-    report = build_reconciliation(
-        database_url=database_url,
-        company_code=company_code,
-        period_yyyymm=period_yyyymm,
-        shopify_config=shopify_config,
-    )
-
     client = GoogleDriveClient(settings.to_drive_config())
 
     if drive_folder_id:
@@ -546,13 +575,21 @@ def sync_payment_reconciliation_to_drive(
             drive_file_id=str(current["id"]),
             drive_file_name=str(current["name"]),
             drive_file_url=str(current.get("webViewLink", "")),
-            shopify_only_accounting=len(report.shopify.only_accounting),
-            shopify_only_payment=len(report.shopify.only_payment),
-            shopify_amount_diff=len(report.shopify.amount_diff),
-            paypal_only_accounting=len(report.paypal.only_accounting),
-            paypal_only_payment=len(report.paypal.only_payment),
-            paypal_amount_diff=len(report.paypal.amount_diff),
+            shopify_only_accounting=0,
+            shopify_only_payment=0,
+            shopify_amount_diff=0,
+            paypal_only_accounting=0,
+            paypal_only_payment=0,
+            paypal_amount_diff=0,
         )
+
+    if is_sales_period_closed(period_yyyymm):
+        raise ValueError(f"Sales period {period_yyyymm} is closed; missing reconciliation cannot be regenerated")
+    shopify_config = settings.to_shopify_config() if settings.shopify_ready else None
+    report = build_reconciliation(
+        database_url=database_url, company_code=company_code,
+        period_yyyymm=period_yyyymm, shopify_config=shopify_config,
+    )
 
     # Before trashing the existing file, read the Bank Transfer sheet to
     # preserve manually entered Pagado / Fecha cobro values, and read Comments
@@ -638,6 +675,27 @@ def sync_payment_reconciliation_to_drive(
         existing_comments=existing_comments or None,
     )
 
+    if existing and (
+        is_file_read_only(existing[0]) or _audited_sales_report_unchanged(
+            client.download_file_bytes(file_id=str(existing[0]["id"])), content
+        )
+    ):
+        current = existing[0]
+        return PaymentReconciliationSyncResult(
+            company_code=company_code,
+            period_yyyymm=period_yyyymm,
+            drive_folder_id=target_folder_id,
+            drive_file_id=str(current["id"]),
+            drive_file_name=str(current["name"]),
+            drive_file_url=str(current.get("webViewLink", "")),
+            shopify_only_accounting=len(report.shopify.only_accounting),
+            shopify_only_payment=len(report.shopify.only_payment),
+            shopify_amount_diff=len(report.shopify.amount_diff),
+            paypal_only_accounting=len(report.paypal.only_accounting),
+            paypal_only_payment=len(report.paypal.only_payment),
+            paypal_amount_diff=len(report.paypal.amount_diff),
+        )
+
     for item in existing:
         client.trash_file(file_id=str(item["id"]))
     created = client.upload_file(
@@ -704,6 +762,42 @@ def sync_gestoria_to_drive(
 
     from lector_facturas.gestoria_workbook import collect_gestoria_data, build_gestoria_workbook
 
+    if not _is_sales_period_frozen(database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm):
+        import psycopg
+        from psycopg.rows import dict_row
+        from lector_facturas.inc_sales_accounting import restore_paid_rever_orders
+
+        with psycopg.connect(database_url, row_factory=dict_row) as conn:
+            restore_paid_rever_orders(conn, period_yyyymm, company_code.upper())
+            conn.commit()
+
+    if company_code.upper() == "LTD" and not _is_sales_period_frozen(
+        database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm,
+    ):
+        import psycopg
+        from psycopg.rows import dict_row
+        from lector_facturas.ltd_sales_accounting import refresh_ltd_sales_period
+
+        with psycopg.connect(database_url, row_factory=dict_row) as conn:
+            refresh_ltd_sales_period(conn, period_yyyymm)
+        from lector_facturas.pyg_snapshot_cache import clear_pyg_snapshot_cache
+
+        clear_pyg_snapshot_cache()
+
+    if company_code.upper() == "INC" and not _is_sales_period_frozen(
+        database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm,
+    ):
+        import psycopg
+        from psycopg.rows import dict_row
+        from lector_facturas.inc_sales_accounting import refresh_inc_sales_period
+
+        with psycopg.connect(database_url, row_factory=dict_row) as conn:
+            refresh_inc_sales_period(conn, period_yyyymm)
+            conn.commit()
+        from lector_facturas.pyg_snapshot_cache import clear_pyg_snapshot_cache
+
+        clear_pyg_snapshot_cache()
+
     if company_code.upper() == "SL" and not _is_sales_period_frozen(
         database_url=database_url,
         company_code=company_code,
@@ -764,6 +858,23 @@ def sync_gestoria_to_drive(
 
     content = build_gestoria_workbook(report)
 
+    if existing and (
+        is_file_read_only(existing[0]) or _audited_sales_report_unchanged(
+            client.download_file_bytes(file_id=str(existing[0]["id"])), content
+        )
+    ):
+        current = existing[0]
+        return GestoriaSyncResult(
+            company_code=company_code,
+            period_yyyymm=period_yyyymm,
+            drive_folder_id=target_folder_id,
+            drive_file_id=str(current["id"]),
+            drive_file_name=str(current["name"]),
+            drive_file_url=str(current.get("webViewLink", "")),
+            n_resumen_rows=len(report.resumen_rows),
+            n_detalle_rows=len(report.detalle_rows),
+        )
+
     for item in existing:
         client.trash_file(file_id=str(item["id"]))
     created = client.upload_file(
@@ -813,6 +924,8 @@ def _normalize_sl_sales_year(*, database_url: str, year: int) -> None:
         ]
 
     for period in periods:
+        if is_sales_period_closed(period):
+            continue
         normalize_sl_sales_period_in_database(
             database_url=database_url,
             period_yyyymm=period,
@@ -823,6 +936,8 @@ def _normalize_sl_sales_year(*, database_url: str, year: int) -> None:
 
 
 def _is_sales_period_frozen(*, database_url: str, company_code: str, period_yyyymm: str) -> bool:
+    if is_sales_period_closed(period_yyyymm):
+        return True
     import psycopg
     from psycopg.rows import dict_row
 

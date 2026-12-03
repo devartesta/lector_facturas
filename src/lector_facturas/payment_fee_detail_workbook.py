@@ -2,16 +2,18 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import datetime
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook
+from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from lector_facturas.fx_rates import EcbFxService
 from lector_facturas.api.store import ReviewStore
 from lector_facturas.payment_fees import (
     PAYPAL_PLATFORM,
@@ -28,7 +30,7 @@ _WHITE_BOLD = Font(color="FFFFFF", bold=True)
 _BOLD = Font(bold=True)
 _THIN = Side(style="thin", color="D9D9D9")
 _BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
-_MONEY_FMT = '#,##0.00;[Red](#,##0.00);-'
+_MONEY_FMT = '#,##0.00;[Red](#,##0.00);0.00'
 _MADRID_TZ = ZoneInfo("Europe/Madrid")
 
 _COMPANY_LABELS = {
@@ -102,13 +104,30 @@ def collect_payment_fee_detail(*, company_code: str, period_yyyymm: str, databas
 
 def build_payment_fee_detail_workbook(bundle: PaymentFeeDetailBundle, output_path: Path | None = None) -> BytesIO:
     wb = Workbook()
-    ws_summary = wb.active
-    ws_summary.title = "Summary"
-    _build_summary_sheet(ws_summary, bundle)
-    _build_transaction_sheet(wb.create_sheet("Detail"), bundle)
-    _build_shopify_raw_sheet(wb.create_sheet("Shopify Raw"), bundle.shopify_raw_rows)
-    _build_paypal_raw_sheet(wb.create_sheet("PayPal Raw"), bundle.paypal_raw_rows)
-
+    ws = wb.active
+    ws.title = "Resumen"
+    _build_shopify_raw_sheet(wb.create_sheet("Shopify"), bundle.shopify_raw_rows)
+    _build_paypal_raw_sheet(wb.create_sheet("PayPal"), bundle.paypal_raw_rows)
+    _build_summary_sheet(ws, bundle)
+    for sheet in wb:
+        sheet.sheet_view.showGridLines = False
+        for row in sheet:
+            for cell in row:
+                cell.font = Font(name="Arial", size=10, bold=cell.font.bold, color=cell.font.color)
+        if sheet != ws:
+            sheet.freeze_panes = "D2"
+            sheet.auto_filter.ref = sheet.dimensions
+            technical = ("E", "I", "K", "L") if sheet.title == "Shopify" else ("I", "J")
+            for col in technical:
+                sheet.column_dimensions[col].hidden = True
+        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.page_setup.orientation = "landscape"
+        sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+        sheet.page_setup.fitToWidth = 1
+        sheet.page_setup.fitToHeight = 0
+    ws["A2"].font = Font(name="Arial", size=16, bold=True)
+    ws.sheet_properties.tabColor = "1F4E78"
+    wb.calculation.fullCalcOnLoad = True
     buf = BytesIO()
     wb.save(buf)
     if output_path is not None:
@@ -118,149 +137,122 @@ def build_payment_fee_detail_workbook(bundle: PaymentFeeDetailBundle, output_pat
     return buf
 
 
+def _summary_costs(bundle: PaymentFeeDetailBundle) -> dict[tuple[str, str], Decimal]:
+    # Match the PYG: group markets within platform/currency before rounding FX.
+    totals = defaultdict(Decimal)
+    for row in bundle.summaries:
+        totals[(row.platform, row.currency_code)] += row.total_cost_amount
+    return {key: abs(value) for key, value in totals.items()}
+
+
+def _source_costs(bundle: PaymentFeeDetailBundle) -> dict[tuple[str, str], Decimal]:
+    totals = defaultdict(Decimal)
+    for row in bundle.shopify_raw_rows:
+        totals[(SHOPIFY_PLATFORM, str(row.get("currency", "")))] += _to_decimal(row.get("fee")) or Decimal(0)
+    for row in bundle.paypal_raw_rows:
+        fee = _to_decimal(row.get("tarifa")) or Decimal(0)
+        extra = Decimal(0)
+        if str(row.get("tipo", "")).upper() == "T0114":
+            extra = abs(_to_decimal(row.get("bruto")) or Decimal(0))
+        elif str(row.get("tipo", "")).upper() == "T1106":
+            extra = abs(fee)
+        totals[(PAYPAL_PLATFORM, str(row.get("divisa", "")))] += -fee + extra
+    return dict(totals)
+
+
 def _build_summary_sheet(ws, bundle: PaymentFeeDetailBundle) -> None:
-    company_label = _COMPANY_LABELS.get(bundle.company_code, bundle.company_code)
-    metrics = calculate_payment_fee_metrics(bundle)
-    ws["A1"] = "Payment Fees Summary"
-    ws["A1"].font = Font(size=14, bold=True)
-    ws["A2"] = "Company"
-    ws["B2"] = company_label
-    ws["A3"] = "Period"
-    ws["B3"] = bundle.period_yyyymm
-
-    _build_tie_out_section(ws, metrics, start_row=5)
-
-    headers = [
-        "Platform",
-        "Market",
-        "Currency",
-        "Transactions",
-        "Payouts",
-        "Fee amount",
-        "Chargeback fee",
-        "Chargeback principal",
-        "PYG cost",
-        "Net amount",
-    ]
-    start_row = 15
-    for col, header in enumerate(headers, start=1):
-        cell = ws.cell(row=start_row, column=col, value=header)
-        cell.fill = _HEADER_FILL
-        cell.font = _WHITE_BOLD
-        cell.border = _BORDER
-        cell.alignment = Alignment(horizontal="center")
-
-    for idx, summary in enumerate(bundle.summaries, start=start_row + 1):
-        values = [
-            summary.platform.upper(),
-            summary.market_code,
-            summary.currency_code,
-            summary.transactions_count,
-            summary.payout_count,
-            abs(summary.fee_amount),
-            abs(summary.chargeback_fee_amount),
-            summary.chargeback_amount,
-            abs(summary.total_cost_amount),
-            summary.net_amount,
-        ]
-        for col, value in enumerate(values, start=1):
-            cell = ws.cell(row=idx, column=col, value=value)
-            cell.border = _BORDER
-            if isinstance(value, Decimal):
+    currency = {"SL": "EUR", "LTD": "GBP", "INC": "USD"}[bundle.company_code]
+    fx = EcbFxService()
+    costs = _summary_costs(bundle)
+    source = _source_costs(bundle)
+    keys = [key for key in sorted(set(costs) | set(source)) if costs.get(key, 0) or source.get(key, 0)]
+    ws["A2"] = "Comisiones de cobro"
+    ws["A3"] = f"{_COMPANY_LABELS[bundle.company_code]} | {bundle.period_yyyymm[4:]}/{bundle.period_yyyymm[:4]}"
+    ws["A5"], ws["B5"] = "Plataforma", f"Gasto en {currency}"
+    last = 16 + len(keys) - 1
+    for row, platform in [(6, "SHOPIFY"), (7, "PAYPAL")]:
+        ws.cell(row, 1, "Shopify" if platform == "SHOPIFY" else "PayPal")
+        ws.cell(row, 2, f'=SUMIFS(E16:E{max(last,16)},A16:A{max(last,16)},"{platform}")')
+    ws["A8"], ws["B8"] = "TOTAL GASTO EN PYG", "=SUM(B6:B7)"
+    ws["A10"] = "Incluye las comisiones por reclamaciones."
+    ws["A11"] = "Los importes de los pedidos reclamados quedan fuera de este gasto."
+    ws["A12"] = "Se usa la fecha de la operación, aunque se liquide en otro mes."
+    for row in ws["B6:B8"]:
+        row[0].alignment = Alignment(horizontal="right")
+    ws["A14"] = "Desglose y comprobación de fuentes"
+    headers = ["Plataforma", "Moneda", "Gasto original", f"Cambio a {currency}", f"Gasto {currency}", "Fuente original", f"Diferencia {currency}"]
+    for col, header in enumerate(headers, 1):
+        ws.cell(15, col, header)
+    for row, (platform, original_currency) in enumerate(keys, 16):
+        amount = costs.get((platform, original_currency), Decimal(0))
+        converted, _ = fx.convert(amount=amount, source_currency=original_currency, reporting_currency=currency, yyyymm=bundle.period_yyyymm)
+        values = [platform.upper(), original_currency, amount, converted.fx_rate,
+                  f"=ROUND(C{row}*D{row},2)"]
+        if platform == SHOPIFY_PLATFORM:
+            n = max(len(bundle.shopify_raw_rows) + 1, 2)
+            values.append(f'=SUMIFS(Shopify!$M$2:$M${n},Shopify!$J$2:$J${n},B{row})')
+        else:
+            n = max(len(bundle.paypal_raw_rows) + 1, 2)
+            values.append(f'=SUMIFS(PayPal!$K$2:$K${n},PayPal!$E$2:$E${n},B{row})')
+        values.append(f"=ROUND(F{row}*D{row},2)-E{row}")
+        for col, value in enumerate(values, 1):
+            ws.cell(row, col, value)
+    total_row = max(last + 1, 17)
+    ws.cell(total_row, 1, "TOTAL")
+    for col in ["E", "G"]:
+        ws[f"{col}{total_row}"] = f"=SUM({col}16:{col}{max(last,16)})"
+    ws.cell(total_row + 2, 1, "Diferencia 0,00: los movimientos coinciden con el gasto del PYG.")
+    ws.cell(total_row + 3, 1, "Gasto original: importe del PYG en su moneda, antes de convertir.")
+    ws.cell(total_row + 4, 1, "Fuente original: suma de comisiones de las pestañas Shopify y PayPal.")
+    ws.cell(total_row + 6, 1, "Fuente: resumen mensual del PYG y movimientos originales de las plataformas.")
+    ws.cell(total_row + 7, 1, "Cambio: mismo tipo mensual del PYG, Banco Central Europeo.")
+    _set_widths(ws, [30, 18, 19, 19, 18, 20, 20])
+    for row in ws.iter_rows():
+        ws.row_dimensions[row[0].row].height = 22
+        for cell in row:
+            cell.alignment = Alignment(vertical="center", horizontal="right" if cell.column > 2 or cell.coordinate in {"B6", "B7", "B8"} else "left")
+            if cell.row >= 16 and cell.column >= 3 or cell.coordinate in {"B6", "B7", "B8"}:
                 cell.number_format = _MONEY_FMT
-
-    totals_row = start_row + 1 + len(bundle.summaries)
-    ws.cell(row=totals_row, column=1, value="TOTAL").font = _BOLD
-    ws.cell(row=totals_row, column=1).fill = _SECTION_FILL
-    ws.cell(row=totals_row, column=1).border = _BORDER
-    totals = {
-        4: sum((summary.transactions_count for summary in bundle.summaries), 0),
-        5: sum((summary.payout_count for summary in bundle.summaries), 0),
-        6: sum((abs(summary.fee_amount) for summary in bundle.summaries), Decimal("0.00")),
-        7: sum((abs(summary.chargeback_fee_amount) for summary in bundle.summaries), Decimal("0.00")),
-        8: sum((summary.chargeback_amount for summary in bundle.summaries), Decimal("0.00")),
-        9: sum((abs(summary.total_cost_amount) for summary in bundle.summaries), Decimal("0.00")),
-        10: sum((summary.net_amount for summary in bundle.summaries), Decimal("0.00")),
-    }
-    for col in range(2, len(headers) + 1):
-        cell = ws.cell(row=totals_row, column=col)
-        if col in totals:
-            cell.value = totals[col]
-            if col >= 6 and isinstance(totals[col], Decimal):
-                cell.number_format = _MONEY_FMT
-        cell.fill = _SECTION_FILL
-        cell.border = _BORDER
-        if col in {4, 5}:
-            cell.alignment = Alignment(horizontal="center")
-
-    payout_start_row = totals_row + 3
-    _build_shopify_payout_timing_section(ws, bundle, payout_start_row)
-    _set_widths(ws, [18, 14, 12, 14, 12, 14, 16, 18, 14, 14])
-
-
-def _build_transaction_sheet(ws, bundle: PaymentFeeDetailBundle) -> None:
-    headers = [
-        "Platform",
-        "Market",
-        "Order",
-        "Type",
-        "Status",
-        "Transaction date",
-        "Payout date",
-        "Payout ID",
-        "Currency",
-        "Gross",
-        "Fee",
-        "Chargeback fee",
-        "Chargeback principal",
-        "PYG cost",
-        "Net",
-    ]
-    _write_headers(ws, headers)
-    for row_idx, tx in enumerate(bundle.transactions, start=2):
-        values = [
-            tx.platform.upper(),
-            tx.market_code,
-            tx.order_name,
-            tx.transaction_type,
-            tx.status,
-            tx.transaction_date,
-            tx.payout_date,
-            tx.external_payout_id,
-            tx.currency_code,
-            tx.gross_amount,
-            tx.fee_amount,
-            tx.chargeback_fee_amount,
-            tx.chargeback_amount,
-            tx.fee_amount + tx.chargeback_fee_amount,
-            tx.net_amount,
-        ]
-        _write_row(ws, row_idx, values, money_cols={10, 11, 12, 13, 14, 15})
-    _set_widths(ws, [12, 12, 16, 14, 16, 22, 22, 18, 10, 12, 12, 16, 18, 12, 12])
+    for row in range(16, last + 1):
+        ws.cell(row, 4).number_format = "0.00000000"
+    for address in ["A5:B5", "A15:G15"]:
+        for row in ws[address]:
+            for cell in row:
+                cell.fill, cell.font = _HEADER_FILL, _WHITE_BOLD
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+    for address in ["A8:B8", f"A{total_row}:G{total_row}"]:
+        for row in ws[address]:
+            for cell in row:
+                cell.fill, cell.font = _SECTION_FILL, _BOLD
+    if keys:
+        ws.conditional_formatting.add(f"G16:G{last}", CellIsRule(operator="notEqual", formula=["0"], fill=PatternFill("solid", fgColor="FCE4D6"), font=Font(color="9C0006")))
+    ws.print_options.horizontalCentered = True
+    ws.print_area = f"A1:G{total_row+7}"
 
 
 def _build_shopify_raw_sheet(ws, rows: tuple[dict, ...]) -> None:
     headers = [
-        "Transaction date",
-        "Type",
-        "Order",
-        "Payout date",
-        "Payout ID",
-        "Amount",
-        "Fee",
-        "Net",
-        "Method",
-        "Currency",
-        "Presentment amount",
-        "Presentment currency",
+        "Fecha operación",
+        "Tipo",
+        "Pedido",
+        "Fecha liquidación",
+        "ID liquidación",
+        "Importe",
+        "Comisión original",
+        "Neto",
+        "Método",
+        "Moneda",
+        "Importe cliente",
+        "Moneda cliente",
+        "Coste original",
     ]
     _write_headers(ws, headers)
     for row_idx, row in enumerate(rows, start=2):
         values = [
-            row.get("transaction_date", ""),
-            _display_shopify_type(row),
+            _excel_date(row.get("transaction_date", "")),
+            str(row.get("type", "")),
             row.get("order_name", ""),
-            row.get("payout_date", ""),
+            _excel_date(row.get("payout_date", "")),
             row.get("payout_id", ""),
             _to_decimal(row.get("amount")),
             _to_decimal(row.get("fee")),
@@ -269,40 +261,43 @@ def _build_shopify_raw_sheet(ws, rows: tuple[dict, ...]) -> None:
             row.get("currency", ""),
             _to_decimal(row.get("presentment_amount")) if row.get("presentment_amount") not in ("", None) else None,
             row.get("presentment_currency", ""),
+            f"=G{row_idx}",
         ]
-        _write_row(ws, row_idx, values, money_cols={6, 7, 8, 11})
-    _set_widths(ws, [22, 12, 16, 22, 18, 12, 12, 12, 16, 10, 16, 18])
+        _write_row(ws, row_idx, values, money_cols={6, 7, 8, 11, 13})
+    _set_widths(ws, [24, 22, 18, 24, 22, 16, 16, 16, 18, 12, 20, 20, 20])
 
 
 def _build_paypal_raw_sheet(ws, rows: tuple[dict, ...]) -> None:
     headers = [
-        "Transaction date",
-        "Order",
-        "Type",
-        "Status",
-        "Currency",
-        "Gross",
-        "Fee",
-        "Net",
-        "Transaction ID",
-        "Reference ID",
+        "Fecha operación",
+        "Pedido",
+        "Tipo",
+        "Estado",
+        "Moneda",
+        "Bruto",
+        "Comisión original",
+        "Neto",
+        "ID transacción",
+        "ID referencia",
+        "Coste original",
     ]
     _write_headers(ws, headers)
     for row_idx, row in enumerate(rows, start=2):
         values = [
-            row.get("transaction_date", ""),
+            _excel_date(row.get("transaction_date", "")),
             row.get("shopify_order_name") or row.get("order_number") or row.get("invoice_number", ""),
             row.get("tipo", ""),
             row.get("estado", ""),
             row.get("divisa", ""),
             _to_decimal(row.get("bruto")),
-            abs(_to_decimal(row.get("tarifa")) or Decimal("0.00")) if row.get("tarifa") not in ("", None) else None,
+            _to_decimal(row.get("tarifa")),
             _to_decimal(row.get("neto")),
             row.get("transaction_id", ""),
             row.get("reference_transaction_id", ""),
+            f'=-G{row_idx}+IF(C{row_idx}="T0114",ABS(F{row_idx}),IF(C{row_idx}="T1106",ABS(G{row_idx}),0))',
         ]
-        _write_row(ws, row_idx, values, money_cols={6, 7, 8})
-    _set_widths(ws, [22, 18, 14, 14, 10, 12, 12, 12, 20, 20])
+        _write_row(ws, row_idx, values, money_cols={6, 7, 8, 11})
+    _set_widths(ws, [24, 20, 22, 18, 12, 16, 16, 16, 26, 26, 20])
 
 
 def _write_headers(ws, headers: list[str]) -> None:
@@ -318,6 +313,8 @@ def _write_row(ws, row_idx: int, values: list, *, money_cols: set[int]) -> None:
     for col, value in enumerate(values, start=1):
         cell = ws.cell(row=row_idx, column=col, value=value)
         cell.border = _BORDER
+        if isinstance(value, datetime):
+            cell.number_format = "dd/mm/yyyy hh:mm"
         if col in money_cols and value is not None:
             cell.number_format = _MONEY_FMT
 
@@ -325,6 +322,12 @@ def _write_row(ws, row_idx: int, values: list, *, money_cols: set[int]) -> None:
 def _set_widths(ws, widths: list[int]) -> None:
     for idx, width in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(idx)].width = width
+
+
+def _excel_date(value):
+    if not value:
+        return None
+    return parse_datetime(str(value)).astimezone(_MADRID_TZ).replace(tzinfo=None)
 
 
 def _transaction_month(value: str) -> str:
@@ -341,131 +344,15 @@ def _to_decimal(value) -> Decimal | None:
 
 
 def calculate_payment_fee_metrics(bundle: PaymentFeeDetailBundle) -> PaymentFeeWorkbookMetrics:
-    total_pyg_cost = sum((abs(summary.total_cost_amount) for summary in bundle.summaries), Decimal("0.00"))
-    shopify_pyg_cost = sum(
-        (abs(summary.total_cost_amount) for summary in bundle.summaries if summary.platform == SHOPIFY_PLATFORM),
-        Decimal("0.00"),
-    )
-    paypal_pyg_cost = sum(
-        (abs(summary.total_cost_amount) for summary in bundle.summaries if summary.platform == PAYPAL_PLATFORM),
-        Decimal("0.00"),
-    )
-    chargeback_fee_total = sum((abs(summary.chargeback_fee_amount) for summary in bundle.summaries), Decimal("0.00"))
-    chargeback_principal_total = sum((summary.chargeback_amount for summary in bundle.summaries), Decimal("0.00"))
-    detail_pyg_cost = sum((tx.fee_amount + tx.chargeback_fee_amount for tx in bundle.transactions), Decimal("0.00"))
-    return PaymentFeeWorkbookMetrics(
-        total_pyg_cost=total_pyg_cost,
-        shopify_pyg_cost=shopify_pyg_cost,
-        paypal_pyg_cost=paypal_pyg_cost,
-        chargeback_fee_total=chargeback_fee_total,
-        chargeback_principal_total=chargeback_principal_total,
-        detail_pyg_cost=detail_pyg_cost,
-        tie_out_delta=detail_pyg_cost - total_pyg_cost,
-    )
-
-
-def _build_tie_out_section(ws, metrics: PaymentFeeWorkbookMetrics, *, start_row: int) -> None:
-    rows = (
-        ("Metric", "Amount"),
-        ("Total PYG month", metrics.total_pyg_cost),
-        ("Shopify subtotal", metrics.shopify_pyg_cost),
-        ("PayPal subtotal", metrics.paypal_pyg_cost),
-        ("Chargeback fee", metrics.chargeback_fee_total),
-        ("Chargeback principal", metrics.chargeback_principal_total),
-        ("Total workbook", metrics.detail_pyg_cost),
-        ("Tie-out delta", metrics.tie_out_delta),
-    )
-    for offset, (label, value) in enumerate(rows):
-        row_idx = start_row + offset
-        label_cell = ws.cell(row=row_idx, column=1, value=label)
-        value_cell = ws.cell(row=row_idx, column=2, value=value)
-        label_cell.border = _BORDER
-        value_cell.border = _BORDER
-        if offset == 0:
-            label_cell.fill = _HEADER_FILL
-            value_cell.fill = _HEADER_FILL
-            label_cell.font = _WHITE_BOLD
-            value_cell.font = _WHITE_BOLD
-            label_cell.alignment = Alignment(horizontal="center")
-            value_cell.alignment = Alignment(horizontal="center")
-            continue
-        if offset in {1, len(rows) - 1}:
-            label_cell.fill = _SECTION_FILL
-            value_cell.fill = _SECTION_FILL
-            label_cell.font = _BOLD
-            value_cell.font = _BOLD
-        value_cell.number_format = _MONEY_FMT
-
-    note_row = start_row + len(rows) + 1
-    ws.cell(
-        row=note_row,
-        column=1,
-        value="Detail uses payment_order_transactions.period_yyyymm; PYG total comes from invoices.payment_fee_monthly_summary.",
-    )
-
-
-def _build_shopify_payout_timing_section(ws, bundle: PaymentFeeDetailBundle, start_row: int) -> None:
-    ws.cell(row=start_row, column=1, value="Shopify Payout Timing").font = _BOLD
-    ws.cell(row=start_row + 1, column=1, value="Only Shopify transactions with transaction date in the selected period.")
-
-    headers = ["Payout month", "Transactions", "Fee amount", "Net amount"]
-    header_row = start_row + 3
-    for col, header in enumerate(headers, start=1):
-        cell = ws.cell(row=header_row, column=col, value=header)
-        cell.fill = _HEADER_FILL
-        cell.font = _WHITE_BOLD
-        cell.border = _BORDER
-        cell.alignment = Alignment(horizontal="center")
-
-    grouped: dict[str, dict[str, Decimal | int]] = defaultdict(
-        lambda: {"transactions": 0, "fee_amount": Decimal("0.00"), "net_amount": Decimal("0.00")}
-    )
-    for row in bundle.shopify_raw_rows:
-        payout_label = _payout_label(str(row.get("payout_date", "") or ""))
-        grouped[payout_label]["transactions"] += 1
-        grouped[payout_label]["fee_amount"] += _to_decimal(row.get("fee")) or Decimal("0.00")
-        grouped[payout_label]["net_amount"] += _to_decimal(row.get("net")) or Decimal("0.00")
-
-    ordered_labels = sorted(grouped.keys(), key=_payout_label_sort_key)
-    for idx, label in enumerate(ordered_labels, start=header_row + 1):
-        values = [
-            label,
-            grouped[label]["transactions"],
-            grouped[label]["fee_amount"],
-            grouped[label]["net_amount"],
-        ]
-        for col, value in enumerate(values, start=1):
-            cell = ws.cell(row=idx, column=col, value=value)
-            cell.border = _BORDER
-            if col >= 3:
-                cell.number_format = _MONEY_FMT
-
-    totals_row = header_row + 1 + len(ordered_labels)
-    ws.cell(row=totals_row, column=1, value="TOTAL").font = _BOLD
-    for col in range(1, len(headers) + 1):
-        cell = ws.cell(row=totals_row, column=col)
-        cell.fill = _SECTION_FILL
-        cell.border = _BORDER
-    if ordered_labels:
-        ws.cell(row=totals_row, column=2, value=f"=SUM(B{header_row + 1}:B{totals_row - 1})")
-        ws.cell(row=totals_row, column=3, value=f"=SUM(C{header_row + 1}:C{totals_row - 1})").number_format = _MONEY_FMT
-        ws.cell(row=totals_row, column=4, value=f"=SUM(D{header_row + 1}:D{totals_row - 1})").number_format = _MONEY_FMT
-
-
-def _payout_label(value: str) -> str:
-    if not value.strip():
-        return "No payout"
-    return _transaction_month(value)
-
-
-def _payout_label_sort_key(label: str) -> tuple[int, str]:
-    if label == "No payout":
-        return (1, label)
-    return (0, label)
-
-
-def _display_shopify_type(row: dict) -> str:
-    value = str(row.get("type", "")).lower()
-    if value == "dispute_withdrawal":
-        return "chargeback"
-    return value
+    currency = {"SL": "EUR", "LTD": "GBP", "INC": "USD"}[bundle.company_code]
+    fx = EcbFxService()
+    def convert(amount, original):
+        return fx.convert(amount=amount, source_currency=original, reporting_currency=currency, yyyymm=bundle.period_yyyymm)[0].amount_reporting
+    totals = defaultdict(Decimal)
+    for (platform, original), amount in _summary_costs(bundle).items():
+        totals[platform] += convert(amount, original)
+    total = sum(totals.values(), Decimal(0))
+    detail = sum((convert(amount, original) for (_, original), amount in _source_costs(bundle).items()), Decimal(0))
+    fees = sum((convert(abs(s.chargeback_fee_amount), s.currency_code) for s in bundle.summaries), Decimal(0))
+    principal = sum((convert(s.chargeback_amount, s.currency_code) for s in bundle.summaries), Decimal(0))
+    return PaymentFeeWorkbookMetrics(total, totals[SHOPIFY_PLATFORM], totals[PAYPAL_PLATFORM], fees, principal, detail, detail-total)

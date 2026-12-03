@@ -1,4 +1,21 @@
 from lector_facturas.period_lock import frozen_periods
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+import pytest
+
+
+def test_monthly_sales_deadline_uses_madrid_and_includes_entire_first_day():
+    from lector_facturas.period_lock import is_sales_period_closed, assert_sales_period_open
+    madrid = ZoneInfo("Europe/Madrid")
+    assert not is_sales_period_closed("202611", now=datetime(2026, 12, 1, 23, 59, 59, tzinfo=madrid))
+    assert is_sales_period_closed("202611", now=datetime(2026, 12, 2, tzinfo=madrid))
+    assert is_sales_period_closed("202612", now=datetime(2027, 1, 1, 23, tzinfo=timezone.utc))
+    assert not is_sales_period_closed("202606", now=datetime(2026, 7, 1, 21, 59, tzinfo=timezone.utc))
+    assert is_sales_period_closed("202606", now=datetime(2026, 7, 1, 22, tzinfo=timezone.utc))
+    with pytest.raises(ValueError, match="closed"):
+        assert_sales_period_open("202611", now=datetime(2026, 12, 2, tzinfo=madrid))
+    with pytest.raises(ValueError):
+        is_sales_period_closed("202613")
 
 
 class _Result:

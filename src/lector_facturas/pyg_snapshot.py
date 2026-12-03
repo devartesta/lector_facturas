@@ -9,6 +9,7 @@ from typing import Literal
 from lector_facturas.fx_rates import EcbFxService
 from lector_facturas.google_drive import GoogleDriveClient
 from lector_facturas.pyg_consolidated_workbook import REPORTING_CURRENCY as CONSOLIDATED_REPORTING_CURRENCY
+from lector_facturas.pyg_consolidated_workbook import load_consolidation_adjustments
 from lector_facturas.pyg_inc_workbook import (
     COMPANY_CODE as INC_COMPANY_CODE,
     DEFAULT_ADMIN_LINES as INC_DEFAULT_ADMIN_LINES,
@@ -205,6 +206,10 @@ def _build_sl_snapshot(
                     detail_code = f"administration_{row.supplier_code.lower()}_{row.detail.lower().replace(' ', '_')}"
                     _add_amount(base_maps, detail_code, row.yyyymm, base_value)
                     _add_amount(eur_maps, detail_code, row.yyyymm, eur_value)
+            elif row.subcategory == "amortization":
+                code = f"amortization_{row.supplier_code.lower()}"
+            elif row.subcategory == "travel_expenses":
+                code = f"travel_expenses_{row.supplier_code.lower()}"
             elif row.subcategory == "technology":
                 code = f"technology_{row.supplier_code.lower()}"
             elif row.subcategory == "otros_gastos":
@@ -290,10 +295,15 @@ def _build_sl_snapshot(
         *[_RowDef(f"marketing_metaads_{region.lower()}", region, 4, "detail", "marketing_metaads", "detail") for region in DEFAULT_MARKETING_REGIONS],
         _RowDef("marketing_googleads", "GOOGLEADS", 3, "section", "marketing", "section"),
         *[_RowDef(f"marketing_googleads_{region.lower()}", region, 4, "detail", "marketing_googleads", "detail") for region in DEFAULT_MARKETING_REGIONS],
+        *[definition for supplier in groups['marketing'] if supplier not in ('METAADS', 'GOOGLEADS')
+          for definition in (
+            _RowDef(f'marketing_{supplier.lower()}', supplier, 3, 'section', 'marketing', 'section'),
+            *[_RowDef(f'marketing_{supplier.lower()}_{region.lower()}', region, 4, 'detail',
+                       f'marketing_{supplier.lower()}', 'detail') for region in DEFAULT_MARKETING_REGIONS])],
         _RowDef("marketing_pct", "Sales / mkt EU", 2, "metric", "marketing", "metric"),
         _RowDef("staff", "Staff", 2, "section", "opex", "section"),
-        _RowDef("staff_payroll", "PAYROLL", 3, "detail", "staff", "detail"),
-        _RowDef("staff_dosconsulting", "DOSCONSULTING", 3, "detail", "staff", "detail"),
+        *[_RowDef(f'staff_{supplier.lower()}', supplier, 3, 'detail', 'staff', 'detail')
+          for supplier in groups['staff']],
         _RowDef("administration", "Administration", 2, "section", "opex", "section", True),
         *[
             row_def
@@ -315,6 +325,10 @@ def _build_sl_snapshot(
         ],
         _RowDef("technology", "Technology", 2, "section", "opex", "section", True),
         *[_RowDef(f"technology_{supplier.lower()}", supplier, 3, "detail", "technology", "detail") for supplier in groups["technology"]],
+        _RowDef("travel_expenses", "Travel & Expenses", 2, "section", "opex", "section", True),
+        *[_RowDef(f"travel_expenses_{supplier.lower()}", supplier, 3, "detail", "travel_expenses", "detail") for supplier in groups["travel_expenses"]],
+        _RowDef("amortization", "Amortization", 2, "section", "opex", "section", True),
+        *[_RowDef(f"amortization_{supplier.lower()}", supplier, 3, "detail", "amortization", "detail") for supplier in groups["amortization"]],
         _RowDef("otros_gastos_group", "Uncategorized Expenses", 2, "section", "opex", "section", True),
         _RowDef("otros_gastos", "Uncategorized Expenses", 3, "detail", "otros_gastos_group", "detail"),
         _RowDef("diferencias_divisas_group", "Currency Adjustment", 1, "section", "expenses", "section", True),
@@ -353,14 +367,17 @@ def _build_sl_snapshot(
             "contributive_margin_pct": ("ratio", "contributive_margin", "product_sales"),
             "marketing_metaads": ("sum_children",),
             "marketing_googleads": ("sum_children",),
-            "marketing": ("sum_codes", ("marketing_metaads", "marketing_googleads")),
+            **{f'marketing_{supplier.lower()}': ('sum_children',) for supplier in groups['marketing']},
+            "marketing": ("sum_first_level_children",),
             "marketing_pct": ("ratio", "product_sales", "marketing"),
             "staff": ("sum_children",),
             "administration": ("sum_first_level_children",),
             "technology": ("sum_children",),
+            "travel_expenses": ("sum_children",),
+            "amortization": ("sum_children",),
             "otros_gastos_group": ("sum_children",),
             "diferencias_divisas_group": ("sum_children",),
-            "opex": ("sum_codes", ("marketing", "staff", "administration", "technology", "otros_gastos_group")),
+            "opex": ("sum_codes", ("marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group")),
             "expenses": ("sum_codes", ("cogs", "opex")),
             "profit": ("subtract_many", "turnover", ("cogs", "opex", "diferencias_divisas_group")),
             "profit_pct": ("ratio", "profit", "product_sales"),
@@ -588,11 +605,13 @@ def _build_simple_company_snapshot(
         for yyyymm, amount in bundle.otros_ingresos_by_period.items():
             if yyyymm in months:
                 _add_amount(base_maps, "otros_ingresos", yyyymm, amount)
-                _add_amount(eur_maps, "otros_ingresos", yyyymm, amount)
+                _add_amount(eur_maps, "otros_ingresos", yyyymm,
+                    getattr(bundle, "otros_ingresos_eur_by_period", {}).get(yyyymm, amount))
         for yyyymm, amount in bundle.diferencias_divisas_by_period.items():
             if yyyymm in months:
                 _add_amount(base_maps, "diferencias_divisas", yyyymm, amount)
-                _add_amount(eur_maps, "diferencias_divisas", yyyymm, amount)
+                _add_amount(eur_maps, "diferencias_divisas", yyyymm,
+                    getattr(bundle, "diferencias_divisas_eur_by_period", {}).get(yyyymm, amount))
         for yyyymm, amount in getattr(bundle, "royalties_by_period", {}).items():
             if yyyymm in months:
                 _add_amount(base_maps, "royalties", yyyymm, amount)
@@ -749,7 +768,7 @@ def _build_consolidated_snapshot(*, months: list[str], database_url: str, settin
         for row in bundle.service_rows:
             if row.yyyymm not in months:
                 continue
-            if row.line_item in {"Ltd", "Inc"} or row.detail in {"renting_cnc", "renting_coche"}:
+            if row.line_item in {"Ltd", "Inc"}:
                 continue
             services_external_by_month[row.yyyymm] += _to_currency(
                 fx_service,
@@ -783,12 +802,15 @@ def _build_consolidated_snapshot(*, months: list[str], database_url: str, settin
             month,
             (load("manufacturing", month, "sl") - load("manufacturing_bbvacnc", month, "sl")) + load("manufacturing", month, "ltd") + load("manufacturing", month, "inc"),
         )
-        for key in ("logistics", "payment_fees", "marketing", "staff", "administration", "technology", "otros_gastos_group", "diferencias_divisas_group"):
+        for key in ("logistics", "payment_fees", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group", "diferencias_divisas_group"):
             sl_value = load(key, month, "sl")
-            if key == "administration":
-                sl_value -= load("administration_bbvacnc", month, "sl")
             _set_amount(base_maps, key, month, sl_value + load(key, month, "ltd") + load(key, month, "inc"))
         _set_amount(base_maps, "royalties", month, load("royalties_total", month, "sl"))
+    for year in _years_for_months(months):
+        for month, amount, _notes in load_consolidation_adjustments(database_url, year):
+            if month in months:
+                _set_amount(base_maps, "diferencias_divisas_group", month,
+                            base_maps.get("diferencias_divisas_group", {}).get(month, Decimal("0")) + amount)
     shopify_company_defs: list[_RowDef] = []
     shopify_company_daily_formulas: dict[str, tuple[str, str]] = {}
     for company_key, company_label in (("sl", "SL"), ("ltd", "Ltd"), ("inc", "Inc")):
@@ -840,6 +862,8 @@ def _build_consolidated_snapshot(*, months: list[str], database_url: str, settin
         _RowDef("staff", "Staff", 2, "section", "opex", "section"),
         _RowDef("administration", "Administration", 2, "section", "opex", "section"),
         _RowDef("technology", "Technology", 2, "section", "opex", "section"),
+        _RowDef("travel_expenses", "Travel & Expenses", 2, "section", "opex", "section"),
+        _RowDef("amortization", "Amortization", 2, "section", "opex", "section"),
         _RowDef("otros_gastos_group", "Uncategorized Expenses", 2, "section", "opex", "section"),
         _RowDef("diferencias_divisas_group", "Currency Adjustment", 1, "section", "expenses", "section"),
         _RowDef("profit", "PROFIT", 0, "metric", None, "kpi"),
@@ -863,7 +887,7 @@ def _build_consolidated_snapshot(*, months: list[str], database_url: str, settin
             "gross_margin_pct": ("ratio", "gross_margin", "product_sales"),
             "contributive_margin": ("diff", "product_sales", "cogs"),
             "contributive_margin_pct": ("ratio", "contributive_margin", "product_sales"),
-            "opex": ("sum_codes", ("marketing", "staff", "administration", "technology", "otros_gastos_group")),
+            "opex": ("sum_codes", ("marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group")),
             "expenses": ("sum_codes", ("cogs", "opex")),
             "profit": ("subtract_many", "turnover", ("cogs", "opex", "diferencias_divisas_group")),
             "profit_pct": ("ratio", "profit", "product_sales"),

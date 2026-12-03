@@ -66,7 +66,12 @@ def parse_openai_pdf(path: Path) -> OpenAIInvoice:
 
 
 def parse_openai_text(text: str, *, original_filename: str) -> OpenAIInvoice:
-    normalized = text.replace("\xa0", " ").replace("\r", "").replace("\x00", "")
+    # Some USD API invoices contain NUL separators around the tax line and in
+    # the invoice number. Preserve the latter as a hyphen, but treat the rest
+    # as whitespace so the monetary fields remain parseable.
+    normalized = text.replace("\xa0", " ").replace("\r", "")
+    normalized = re.sub(r"(?<=[A-Z0-9])\x00(?=[0-9])", "-", normalized)
+    normalized = normalized.replace("\x00", " ")
     invoice_number = _extract(normalized, r"Invoice number\s+([A-Z0-9-]+)")
     is_receipt = "Receipt number" in normalized or normalized.lstrip().startswith("Receipt")
     date_label = "Date paid" if is_receipt else "Date of issue"
@@ -81,11 +86,20 @@ def parse_openai_text(text: str, *, original_filename: str) -> OpenAIInvoice:
         currency_symbol = "$"
         currency_code = "USD"
         division_invoice = "receipt" if is_receipt else "api_usage"
-    net_amount = _parse_money(_extract(normalized, rf"Total excluding tax\s+\{currency_symbol}([0-9,]+\.[0-9]{{2}})"))
-    vat_amount = _parse_money(_extract(normalized, rf"VAT - Spain\s+[0-9]{{1,2}}% on \{currency_symbol}[0-9,]+\.[0-9]{{2}}\s+\{currency_symbol}([0-9,]+\.[0-9]{{2}})"))
-    vat_percent = Decimal(_extract(normalized, r"VAT - Spain\s+([0-9]{1,2})%"))
-    total_label = "Amount paid" if is_receipt else "Amount due"
-    gross_amount = _parse_money(_extract(normalized, rf"{total_label}\s+\{currency_symbol}([0-9,]+\.[0-9]{{2}})"))
+    if "Total excluding tax" not in normalized and "Amount due" in normalized:
+        # New OpenAI invoices show a single reverse-charge total instead of VAT Spain.
+        gross_amount = _parse_money(_extract(normalized, rf"Amount due\s+{re.escape(currency_symbol)}([0-9,]+\.[0-9]{{2}})"))
+        net_amount = gross_amount
+        vat_amount = Decimal("0")
+        vat_percent = Decimal("0")
+    else:
+        net_amount = _parse_money(_extract(normalized, rf"Total excluding tax\s+\{currency_symbol}([0-9,]+\.[0-9]{{2}})"))
+        vat_amount = _parse_money(_extract(normalized, rf"VAT - Spain\s+[0-9]{{1,2}}% on \{currency_symbol}[0-9,]+\.[0-9]{{2}}\s+\{currency_symbol}([0-9,]+\.[0-9]{{2}})"))
+        vat_percent = Decimal(_extract(normalized, r"VAT - Spain\s+([0-9]{1,2})%"))
+        total_label = "Amount paid" if is_receipt else "Amount due"
+        gross_amount = _parse_money(_extract(normalized, rf"{total_label}\s+\{currency_symbol}([0-9,]+\.[0-9]{{2}})"))
+    if 'ChatGPT Pro Subscription' in normalized:
+        division_invoice = 'chatgpt_pro'
     period_match = re.search(r"([A-Za-z]{3,9} [0-9]{1,2})\s*[–-]\s*([A-Za-z]{3,9} [0-9]{1,2}, [0-9]{4})", normalized)
     if period_match:
         billing_period_end = _parse_english_date(period_match.group(2))

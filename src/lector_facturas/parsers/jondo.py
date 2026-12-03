@@ -101,11 +101,13 @@ def _detect_billed_company(text: str) -> str:
 
 def _invoice_number_from_filename(original_filename: str) -> str:
     stem = Path(original_filename).stem
-    match = re.fullmatch(r"(\d+-AS-\d+)", stem, flags=re.IGNORECASE)
+    match = re.fullmatch(r"(?:JONDO_\d{8}_)?(\d+-AS-\d+)", stem, flags=re.IGNORECASE)
     return match.group(1).upper() if match else ""
 
 
 def _detect_issuer_company(text: str) -> str:
+    if "JONDO UK VAT" in text.upper():
+        return "JONDO UK"
     if "SENSARIA" in text.upper():
         return "JONDO US"
     return ISSUER_COMPANY_NAME

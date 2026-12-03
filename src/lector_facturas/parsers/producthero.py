@@ -11,7 +11,7 @@ from pypdf import PdfReader
 
 COMPANY_NAME = "ARTESTA STORE, S.L."
 ISSUER_COMPANY_NAME = "PRODUCTHERO"
-SUPPLIER_CODE = "PRODUCTHERO"
+SUPPLIER_CODE = "CHANNABLE"
 MONTHS_EN = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
     "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
@@ -52,7 +52,7 @@ class ProductheroInvoice:
             "gross_amount": format(self.gross_amount, "f"),
             "vat_amount": format(self.vat_amount, "f"),
             "net_amount": format(self.net_amount, "f"),
-            "tax_label": "REVERSE_CHARGE",
+            "tax_label": "REVERSE_CHARGE" if self.vat_percent == 0 else "VAT",
         }
 
 
@@ -63,9 +63,9 @@ def parse_producthero_pdf(path: Path) -> ProductheroInvoice:
 
 def parse_producthero_text(text: str, *, original_filename: str) -> ProductheroInvoice:
     normalized = text.replace("\xa0", " ").replace("\r", "")
-    invoice_number = _extract(normalized, r"Invoice #.?[—-]([0-9]+)")
-    invoice_date = _parse_date(_extract(normalized, r"Invoice Date.?[—-]([A-Za-z]{3} [0-9]{1,2}, [0-9]{4})"))
-    billing_match = re.search(r"Billing Period.?[—-]([A-Za-z]{3} [0-9]{1,2}) to ([A-Za-z]{3} [0-9]{1,2}, [0-9]{4})", normalized)
+    invoice_number = _extract(normalized, r"Invoice\s*#\s*[—-]\s*([0-9]+)")
+    invoice_date = _parse_date(_extract(normalized, r"Invoice Date\s*[—-]\s*([A-Za-z]{3} [0-9]{1,2}, [0-9]{4})"))
+    billing_match = re.search(r"Billing Period\s*[—-]\s*([A-Za-z]{3} [0-9]{1,2}) to ([A-Za-z]{3} [0-9]{1,2}, [0-9]{4})", normalized)
     if billing_match:
         end_date = _parse_date(billing_match.group(2))
         start_date = _parse_date(f"{billing_match.group(1)}, {end_date.year}")
@@ -76,7 +76,7 @@ def parse_producthero_text(text: str, *, original_filename: str) -> ProductheroI
     else:
         billing_period_start = invoice_date
         billing_period_end = invoice_date
-    gross_amount = _parse_decimal(_extract(normalized, r"Invoice Amount.?[—-]([0-9.,]+)\s*€"))
+    gross_amount = _parse_decimal(_extract(normalized, r"Invoice Amount\s*[—-]\s*([0-9.,]+)\s*€"))
     return ProductheroInvoice(
         supplier_code=SUPPLIER_CODE,
         supplier_name=SUPPLIER_CODE,
@@ -112,4 +112,4 @@ def _parse_date(raw: str) -> date:
 
 
 def _parse_decimal(raw: str) -> Decimal:
-    return Decimal(raw.replace(".", "").replace(",", "."))
+    return Decimal(raw.replace(".", "").replace(",", ".") if "," in raw else raw)

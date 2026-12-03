@@ -52,6 +52,9 @@ from lector_facturas.parsers.portclearance import parse_portclearance_pdf
 from lector_facturas.parsers.pressing import parse_pressing_pdf
 from lector_facturas.parsers.proco import ProcoInvoice, parse_proco_bundle, parse_proco_pdf
 from lector_facturas.parsers.producthero import parse_producthero_pdf
+from lector_facturas.parsers.channable import parse_channable_pdf
+from lector_facturas.parsers.artlist import parse_artlist_pdf
+from lector_facturas.parsers.metawhatsapp import parse_metawhatsapp_pdf
 from lector_facturas.parsers.quickbooks import parse_quickbooks_pdf, parse_quickbooks_text
 from lector_facturas.parsers.railway import parse_railway_pdf
 from lector_facturas.parsers.regus import parse_regus_pdf
@@ -115,7 +118,7 @@ PARSER_RULES: tuple[ParserRule, ...] = (
     ParserRule("APPHOTOES", "apphoto", parse_apphoto_pdf, sender_contains=("apphoto.es",), filename_regexes=(r"^\d{4}-1-\d+\.pdf$",)),
     ParserRule("APPHOTOCAN", "apphoto", parse_apphoto_pdf, sender_contains=("apphoto.net",), filename_regexes=(r"^fra\.\d+\.pdf$",)),
     ParserRule("ADOBE", "adobe", parse_adobe_pdf, filename_contains=("iee",), sender_contains=("adobe",), text_contains=("adobe",)),
-    ParserRule("ADEPLUS", "adeplus", parse_adeplus_pdf, filename_contains=("factura-",), text_contains=("adeplus consultores", "servicios integrales en proteccion de datos", "servicios integrales en protección de datos")),
+    ParserRule("ADEPLUS", "adeplus", parse_adeplus_pdf, filename_contains=("adeplus",), text_contains=("adeplus consultores", "servicios integrales en proteccion de datos", "servicios integrales en protección de datos")),
     ParserRule(
         "ARTLINK",
         "artlink",
@@ -166,6 +169,7 @@ PARSER_RULES: tuple[ParserRule, ...] = (
     ParserRule("MAISONS", "maisons", parse_maisons_pdf, filename_contains=("invoice-000000323475",), sender_contains=("maisonsdumonde", "mirakl"), text_contains=("maisons du monde france sas", "facture n")),
     ParserRule("LIVITUM", "rappel", parse_rappel_pdf, filename_contains=("factura_a_",), text_contains=("home design labs", "rappel 2025")),
     ParserRule("MASMOVIL", "masmovil", parse_masmovil_pdf, sender_contains=("masmovil",), subject_contains=("masmovil",), text_contains=("xfera moviles", "masmovil negocios")),
+    ParserRule("METAWHATSAPP", "metawhatsapp", parse_metawhatsapp_pdf, filename_contains=("wamsg-",), text_contains=("whatsapp business account",)),
     ParserRule("METAADS", "meta_ads", parse_meta_ads_pdf, sender_contains=("meta", "facebook"), text_contains=("meta platforms ireland", "facebook")),
     ParserRule("MICROSOFT", "microsoft", parse_microsoft_pdf, sender_contains=("microsoft",), filename_contains=("microsoft",), text_contains=("microsoft iberica", "numero de facturacion g")),
     ParserRule("NODA", "noda", parse_noda_pdf, sender_contains=("noda",), filename_contains=("020-26", "noda", "factura enero 2026"), text_contains=("asesoria fiscal noda", "noda y asociados")),
@@ -174,7 +178,8 @@ PARSER_RULES: tuple[ParserRule, ...] = (
     ParserRule("PHOENIX", "phoenix", parse_phoenix_pdf, filename_contains=("f260634",), sender_contains=("equipdeservei.com",), text_contains=("phoenix maintenance", "equip de servei")),
     ParserRule("PORTCLEARANCE", "portclearance", parse_portclearance_pdf, sender_contains=("port clearance", "portclearance"), filename_contains=("pcsi",), text_contains=("port clearance services",)),
     ParserRule("PRESSING", "pressing", parse_pressing_pdf, text_contains=("pressing impressi digital", "detalle en hoja excel adjunta")),
-    ParserRule("PRODUCTHERO", "producthero", parse_producthero_pdf, sender_contains=("producthero",), filename_contains=("invoice_205588", "invoice_211723", "producthero"), text_contains=("producthero", "product hero")),
+    ParserRule("ARTLIST", "artlist", parse_artlist_pdf, sender_contains=("artlist",), text_contains=("artlist uk ltd",)),
+    ParserRule("CHANNABLE", "channable", parse_channable_pdf, sender_contains=("producthero", "channable"), filename_contains=("invoice_205588", "invoice_211723", "producthero", "channable"), text_contains=("producthero", "product hero", "channable")),
     ParserRule("PROCO", "proco", parse_proco_pdf, sender_contains=("precisionproco", "precision printing"), text_contains=("precision printing co. ltd", "direct mailing", "carriage", "postage")),
     ParserRule("RAILWAY", "railway", parse_railway_pdf, filename_contains=("1602c2f5",), sender_contains=("railway",), text_contains=("railway corporation",)),
     ParserRule("QUICKBOOKS", "quickbooks", parse_quickbooks_pdf, sender_contains=("intuit", "quickbooks"), text_contains=("intuit inc.", "quickbooks online plus", "period for monthly fees")),

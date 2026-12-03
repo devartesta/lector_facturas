@@ -241,6 +241,7 @@ class ReconciliationReport:
     paypal_payment_total:     Decimal = field(default_factory=lambda: Decimal("0"))
     gift_card_accounting_total: Decimal = field(default_factory=lambda: Decimal("0"))
     gift_card_payment_total:    Decimal = field(default_factory=lambda: Decimal("0"))
+    exchange_operations: list[dict] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -475,8 +476,21 @@ def build_reconciliation(
         )
     ventas_table = _period_sales_table(period_yyyymm)
     preferred_detail_cte = _preferred_current_detail_rows_cte(period_yyyymm)
+    if company_code == "INC":
+        from lector_facturas.inc_sales_accounting import inc_sales_detail_sql
+
+        preferred_detail_cte = (
+            "request AS (SELECT %s::text,%s::text,%s::text,%s::text,%s::text), "
+            f"preferred_detail_rows AS ({inc_sales_detail_sql(period_yyyymm)})"
+        )
+
+    from lector_facturas.inc_sales_accounting import exchange_families, group_exchange_entries
 
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
+        exchange_groups = exchange_families(conn.execute(
+            "SELECT raw_json->>'name' AS order_name, raw_json->>'note' AS note "
+            "FROM shopify.json_orders WHERE raw_json->>'note' ILIKE '%exchange%'"
+        ).fetchall())
         # -- Accounting: one row per order_name.
         # Includes both sales (positive) and refund lines (negative) so the net
         # per order matches what the payment channel should have settled.
@@ -532,7 +546,7 @@ def build_reconciliation(
             FROM invoices.shopify_payout_transactions
             WHERE company_code  = %s
               AND to_char(transaction_date AT TIME ZONE 'Europe/Madrid', 'YYYYMM') = %s
-              AND type IN ('charge', 'refund', 'dispute_withdrawal', 'dispute_reversal')
+              AND type IN ('charge', 'refund', 'shop_cash_credit', 'shop_cash_debit', 'dispute_withdrawal', 'dispute_reversal')
               AND order_name IS NOT NULL AND order_name <> ''
             GROUP BY order_name
             """,
@@ -633,9 +647,10 @@ def build_reconciliation(
                             END
                     END
                 )                       AS importe_pago,
-                bool_or(t.tipo IN ('T1110', 'T1111')) AS tiene_chargeback,
+                bool_or(t.tipo IN ('T1106', 'T1110', 'T1111')) AS tiene_chargeback,
                 CASE
                     WHEN bool_or(t.tipo = 'T1112') THEN 'Won'
+                    WHEN bool_or(t.tipo = 'T1106') THEN 'Likely lost'
                     WHEN bool_or(t.tipo IN ('T1110', 'T1111')) THEN 'In dispute'
                     ELSE NULL
                 END                     AS chargeback_status
@@ -647,6 +662,7 @@ def build_reconciliation(
             LEFT JOIN shopify.json_orders j
                 ON j.raw_json ->> 'name' = COALESCE(NULLIF(t.shopify_order_name, ''), parent.shopify_order_name)
             WHERE t.company_code = %s
+              AND t.tipo IN ('T0006','T1107','T1106','T1110','T1111','T1112')
               AND to_char(
                     t.transaction_date AT TIME ZONE 'Europe/Madrid',
                     'YYYYMM'
@@ -1100,6 +1116,8 @@ def build_reconciliation(
         acct: dict[str, dict],
         pay: dict[str, dict],
     ) -> ChannelReconciliation:
+        acct = group_exchange_entries(acct, exchange_groups, "importe_contab")
+        pay = group_exchange_entries(pay, exchange_groups, "importe_pago")
         all_names = set(acct.keys()) | set(pay.keys())
         result = ChannelReconciliation()
         for name in sorted(all_names):
@@ -1227,6 +1245,16 @@ def build_reconciliation(
     # the summary bridge we treat the redeemed amount as collected by that channel.
     gift_card_payment_total = gift_card_accounting_total
 
+    exchange_operations = []
+    for family in exchange_groups:
+        if not family.intersection(set(shopify_acct) | set(paypal_acct) | set(shopify_pay) | set(paypal_pay)):
+            continue
+        accounting = sum((_dec(r["importe_contab"]) for r in acct_rows if r["order_name"] in family), _D0)
+        payment = sum((_dec(rows[n]["importe_pago"]) for rows in (shopify_pay, paypal_pay)
+                       for n in family if n in rows), _D0)
+        exchange_operations.append({"orders": sorted(family), "accounting_gross": accounting,
+                                    "payout_gross": payment, "difference": payment - accounting})
+
     return ReconciliationReport(
         period_yyyymm=period_yyyymm,
         company_code=company_code,
@@ -1241,4 +1269,5 @@ def build_reconciliation(
         paypal_payment_total=paypal_payment_total,
         gift_card_accounting_total=gift_card_accounting_total,
         gift_card_payment_total=gift_card_payment_total,
+        exchange_operations=exchange_operations,
     )

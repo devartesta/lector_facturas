@@ -11,6 +11,7 @@ except ImportError:  # pragma: no cover
     dict_row = None  # type: ignore[assignment]
 
 from lector_facturas.sales_normalization import normalize_sl_sales_detail_row
+from lector_facturas.period_lock import is_sales_period_closed
 
 
 def _period_table(schema: str, prefix: str, period_yyyymm: str) -> str:
@@ -148,8 +149,33 @@ def rebuild_frozen_ventas_pyg(conn: Any, *, period_yyyymm: str) -> None:
     )
 
 
+def _exclude_shopify_test_sales(conn: Any, *, period_yyyymm: str) -> list[dict[str, Any]]:
+    """Exclude explicit Shopify tests from accounting; preserve original order data."""
+    detail_table = _period_table("finance", "informe_vat_gestorias_detalle", period_yyyymm)
+    excluded = conn.execute(
+        f"""SELECT d.order_name, d.shown_gross_presentment, d.shown_net_presentment
+            FROM {detail_table} d JOIN shopify.json_orders j
+              ON j.raw_json ->> 'name' = d.order_name
+            WHERE j.raw_json ->> 'test' = 'true'
+              AND d.order_month_yyyymm = %s
+            ORDER BY d.order_name""",
+        (period_yyyymm,),
+    ).fetchall()
+    for table in (detail_table, "finance.informe_vat_gestorias_detalle"):
+        conn.execute(
+            f"""DELETE FROM {table} d USING shopify.json_orders j
+                WHERE d.order_name = j.raw_json ->> 'name'
+                  AND d.order_month_yyyymm = %s
+                  AND j.raw_json ->> 'test' = 'true'""",
+            (period_yyyymm,),
+        )
+    return [dict(row) for row in excluded]
+
+
 def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: str) -> dict[str, Any]:
     """Persist the shared SL normalization before reports are generated."""
+    if is_sales_period_closed(period_yyyymm):
+        return {"period_yyyymm": period_yyyymm, "status": "closed", "updated_orders": 0}
     if psycopg is None:
         raise RuntimeError("psycopg is not installed")
 
@@ -186,6 +212,7 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
                 "net": str(totals.get("net_eur") or 0),
             }
 
+        excluded_tests = _exclude_shopify_test_sales(conn, period_yyyymm=period_yyyymm)
         rows = conn.execute(
             f"""
             SELECT
@@ -372,6 +399,9 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
             WHERE COALESCE(d.is_rever_tag, 0) = 0
                OR COALESCE(d.payment_gateway_names, '[]'::jsonb)
                   @> '["shopify_payments"]'::jsonb
+               OR EXISTS (SELECT 1 FROM invoices.paypal_transactions_raw p
+                          WHERE p.shopify_order_name=d.order_name AND p.company_code='SL'
+                            AND p.tipo IN ('T0006','T1107') AND p.bruto<>0)
             GROUP BY d.order_month_yyyymm, COALESCE(d.shipping_country_code, 'XX'),
                      d.payment_currency, d.is_rever_tag, d.is_hannun_tag, d.is_mirakl_tag,
                      v.is_choose_tag, v.is_toasty_tag,
@@ -416,6 +446,9 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
                     COALESCE(d.is_rever_tag, 0) = 0
                     OR COALESCE(d.payment_gateway_names, '[]'::jsonb)
                        @> '["shopify_payments"]'::jsonb
+                    OR EXISTS (SELECT 1 FROM invoices.paypal_transactions_raw p
+                               WHERE p.shopify_order_name=d.order_name AND p.company_code='SL'
+                                 AND p.tipo IN ('T0006','T1107') AND p.bruto<>0)
                   )
             """
         ).fetchone()
@@ -449,6 +482,7 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
         "period_yyyymm": period_yyyymm,
         "status": "updated",
         "updated_orders": len(changed),
+        "excluded_test_orders": excluded_tests,
         "orders": int(totals["orders"] or 0),
         "gross": str(totals["gross"] or 0),
         "tax": str(totals["tax"] or 0),
