@@ -56,6 +56,41 @@ def _audited_sales_report_unchanged(previous: bytes, generated: bytes) -> bool:
             new.close()
 
 
+def _assert_closed_pyg_sales_unchanged(previous: bytes, generated: bytes) -> None:
+    """An expense publication must not replace closed sales with live data."""
+    from io import BytesIO
+    import re
+    from openpyxl import load_workbook
+
+    def closed_rows(content):
+        workbook = load_workbook(BytesIO(content), read_only=True, data_only=False)
+        result = {}
+        try:
+            for name in workbook.sheetnames:
+                if not (name.startswith("i-shopify-") or name in {"i-sl", "i-ltd", "i-inc"}):
+                    continue
+                for row in workbook[name].values:
+                    period = str(row[0] or "")
+                    if not re.fullmatch(r"[0-9]{6}", period) or not is_sales_period_closed(period):
+                        continue
+                    if name in {"i-sl", "i-ltd", "i-inc"} and not str(row[1] or "").startswith(("shopify", "marketplace", "rappel", "supplies", "services")):
+                        continue
+                    values = list(row)
+                    while values and values[-1] is None:
+                        values.pop()
+                    result.setdefault((name, period), []).append(tuple(values))
+            return {key: sorted(rows, key=repr) for key, rows in result.items()}
+        finally:
+            workbook.close()
+
+    old, new = closed_rows(previous), closed_rows(generated)
+    changed = sorted({period for (name, period) in old.keys() | new.keys()
+                      if old.get((name, period), []) != new.get((name, period), [])})
+    if changed:
+        raise RuntimeError("Closed PYG sales differ from the published Excel; publication refused: " + ", ".join(changed))
+
+
+
 @dataclass(frozen=True)
 class PygSlSyncResult:
     year: int
@@ -140,6 +175,10 @@ def sync_pyg_sl_to_drive(
     target_name = file_name or f"pyg_sl_{year}.xlsx"
     existing = client.list_files(parent_id=target_folder_id, name=target_name)
     for item in existing:
+        _assert_closed_pyg_sales_unchanged(
+            client.download_file_bytes(file_id=str(item["id"])), output_path.read_bytes(),
+        )
+    for item in existing:
         client.trash_file(file_id=str(item["id"]))
     created = client.upload_file(
         name=target_name,
@@ -189,6 +228,10 @@ def sync_pyg_inc_to_drive(
     target_folder_id = drive_folder_id or settings.drive_root_folder_id
     target_name = file_name or f"pyg_inc_{year}.xlsx"
     existing = client.list_files(parent_id=target_folder_id, name=target_name)
+    for item in existing:
+        _assert_closed_pyg_sales_unchanged(
+            client.download_file_bytes(file_id=str(item["id"])), output_path.read_bytes(),
+        )
     for item in existing:
         client.trash_file(file_id=str(item["id"]))
     created = client.upload_file(
@@ -240,6 +283,10 @@ def sync_pyg_ltd_to_drive(
     target_name = file_name or f"pyg_ltd_{year}.xlsx"
     existing = client.list_files(parent_id=target_folder_id, name=target_name)
     for item in existing:
+        _assert_closed_pyg_sales_unchanged(
+            client.download_file_bytes(file_id=str(item["id"])), output_path.read_bytes(),
+        )
+    for item in existing:
         client.trash_file(file_id=str(item["id"]))
     created = client.upload_file(
         name=target_name,
@@ -290,6 +337,10 @@ def sync_pyg_consolidated_to_drive(
     target_folder_id = drive_folder_id or settings.drive_root_folder_id
     target_name = file_name or f"pyg_consolidado_{year}.xlsx"
     existing = client.list_files(parent_id=target_folder_id, name=target_name)
+    for item in existing:
+        _assert_closed_pyg_sales_unchanged(
+            client.download_file_bytes(file_id=str(item["id"])), output_path.read_bytes(),
+        )
     for item in existing:
         client.trash_file(file_id=str(item["id"]))
     created = client.upload_file(
