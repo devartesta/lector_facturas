@@ -70,15 +70,15 @@ company,current_folder,provider_name,supplier_code,destination_path,notes,sender
 "ARTESTA STORE, S.L.",GVW,GvW Graf von Westphalen Rechtsanwaelte Steuerberater Partnerschaft mbB,GVW,expenses/opex/administration,Legal and German VAT advisory,N.Roesner@gvw.com;P.Hamann@gvw.com;b.mertgen@gvw.com
 "ARTESTA STORE, S.L.",FLOWINCONTEXT,Maria Macarena Ferreira Cortes - Flow In Context Academy,FLOWINCONTEXT,expenses/opex/administration,English training - Administration classification authorized by Adria 2026-11-20,maca@flowincontext.academy
 "ARTESTA STORE, S.L.",KIWI,Kiwi.com s.r.o.,KIWI,expenses/opex/travel_expenses,Travel & Expenses,tickets@kiwi.com
-"ARTESTA STORE, S.L.",AMAZON,AMAZON,AMAZON,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
-"ARTESTA STORE, S.L.",BOUTIQUE DEL TABLERO,BOUTIQUE DEL TABLERO,BOUTIQUETABLERO,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
-"ARTESTA STORE, S.L.",CREATE,CREATE,CREATE,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
-"ARTESTA STORE, S.L.",IKEA,IKEA,IKEA,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
-"ARTESTA STORE, S.L.",MEDIAMARKT,MEDIAMARKT,MEDIAMARKT,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
-"ARTESTA STORE, S.L.",PCCOMPONENTES,PCCOMPONENTES,PCCOMPONENTES,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
-"ARTESTA STORE, S.L.",SKLUM,SKLUM,SKLUM,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
-"ARTESTA STORE, S.L.",SWEEEK,SWEEEK,SWEEEK,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
-"ARTESTA STORE, S.L.",THE MASIE,THE MASIE,THEMASIE,expenses/opex/amortization,Office purchases; amortization schedule pending. Original acquisitions are not direct Pyg charges.,
-"ARTESTA STORE, S.L.",TUTROCITO,TUTROCITO,TUTROCITO,expenses/opex/office,Invoice 20261143987 approved for November 2026 Office expense (net 173.62 EUR). Supplement 20261245196 remains pending.,
+"ARTESTA STORE, S.L.",AMAZON,AMAZON,AMAZON,expenses/opex/office,Office purchases classified as direct Office expenses by Adria on 2026-12-09; real invoices required.,
+"ARTESTA STORE, S.L.",BOUTIQUE DEL TABLERO,BOUTIQUE DEL TABLERO,BOUTIQUETABLERO,expenses/opex/office,Office purchases classified as direct Office expenses by Adria on 2026-12-09; real invoices required.,
+"ARTESTA STORE, S.L.",CREATE,CREATE,CREATE,expenses/opex/office,Office purchases classified as direct Office expenses by Adria on 2026-12-09; real invoices required.,
+"ARTESTA STORE, S.L.",IKEA,IKEA,IKEA,expenses/opex/office,Office purchases classified as direct Office expenses by Adria on 2026-12-09; real invoices required.,
+"ARTESTA STORE, S.L.",MEDIAMARKT,MEDIAMARKT,MEDIAMARKT,expenses/opex/office,Office purchases classified as direct Office expenses by Adria on 2026-12-09; real invoices required.,
+"ARTESTA STORE, S.L.",PCCOMPONENTES,PCCOMPONENTES,PCCOMPONENTES,expenses/opex/office,Office purchases classified as direct Office expenses by Adria on 2026-12-09; real invoices required.,
+"ARTESTA STORE, S.L.",SKLUM,SKLUM,SKLUM,expenses/opex/office,Office purchases classified as direct Office expenses by Adria on 2026-12-09; real invoices required.,
+"ARTESTA STORE, S.L.",SWEEEK,SWEEEK,SWEEEK,expenses/opex/office,Office purchases classified as direct Office expenses by Adria on 2026-12-09; real invoices required.,
+"ARTESTA STORE, S.L.",THE MASIE,THE MASIE,THEMASIE,expenses/opex/office,Office purchases classified as direct Office expenses by Adria on 2026-12-09; real invoices required.,
+"ARTESTA STORE, S.L.",TUTROCITO,TUTROCITO,TUTROCITO,expenses/opex/office,Invoice 20261143987 in November 2026; supplement 20261245196 in December 2026. Both approved Office expenses by Adria on 2026-12-09.,
 "ARTESTA STORE, S.L.",ACTIVA,"GRUPO EMPRESARIAL E5E, S.L.",ACTIVA,expenses/opex/office,Office rental agency commission; not the landlord.,vpresas@activaproperties.com
 "ARTESTA STORE, S.L.",JOSEL,"JOSEL, S.L.U.",JOSEL,expenses/opex/office,Landlord CIF B08236127; rent starts February 2027. Deposits and prepaid rent are not December 2026 expenses.,alquileres@grupnn.com

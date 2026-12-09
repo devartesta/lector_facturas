@@ -12,27 +12,12 @@
 - Una corrección de un cierre exige una instrucción expresa y documentada.
 - Véase `docs/sales-month-close.md` para el procedimiento y la revisión mensual.
 
-# Compras de oficina y amortizaciones
+# Compras de oficina — Office (instrucción vigente de Adrià, 09/12/2026)
 
-- Los nombres de proveedores deben figurar siempre en MAYÚSCULAS, tanto al
-  darlos de alta en BD como al mostrarlos en el PyG.
-- Las facturas deben usar el formato habitual `PROVEEDOR_AAAAMMDD_NUMEROFACTURA.pdf`,
-  con el proveedor en MAYÚSCULAS y la fecha real de emisión. Reutilizar
-  `invoice_ingestion.build_final_name`; no añadir importe, moneda ni guiones a la fecha.
-- Los originales van en `Artesta Store, S.L/AAAA/AAAAMM/expenses/opex/amortization`,
-  por fecha de emisión. Una confirmación de pedido no sustituye a la factura.
-- Corrección expresa de Adrià del 09/12/2026: ACTIVA 2026/097 y la primera factura TUTROCITO 20261143987 corresponden a noviembre. Las demás facturas disponibles de las compras de oficina (PCCOMPONENTES 12026509376, MEDIAMARKT E601-B001260000114242 y E601-B001260000114243, suplemento TUTROCITO 20261245196) corresponden a diciembre por su fecha de emisión y sus originales se ubican en `2026/202612/expenses/opex/amortization`. Esta instrucción sustituye la agrupación documental de las cinco facturas en noviembre indicada el 03/12/2026. El mes documental no aprueba cuotas ni gastos directos.
-- En el PyG de SL se muestran `OPEX > Amortization` y los proveedores identificados.
-  Las cuotas y el inicio siguen pendientes de decisión de Adrià (03/12/2026).
-- No imputar directamente el neto de las facturas de adquisición al PyG ni calcular
-  cuotas provisionales. El colector excluye esos originales del gasto; la estructura
-  queda a cero hasta que se apruebe el plan. Mantener sin alta los proveedores desconocidos.
-- Las facturas completas de MediaMarkt de 03/12/2026 sustituyen a las simplificadas;
-  estas se conservan en `superseded` y nunca se suman como nuevas compras.
-
-## Office — instrucción expresa de Adrià del 09/12/2026
-
-- Nueva categoría `OPEX > Office` para alquiler y gastos de oficina. Proveedores en MAYÚSCULAS.
-- Excepción aprobada: TUTROCITO 20261143987 (emisión 27/11/2026; neto 173,62 EUR; IVA 36,45 EUR; total 210,07 EUR) se imputa en noviembre de 2026 a Office (corrección expresa posterior del 09/12/2026). Se conserva el original en la carpeta documental de amortization de noviembre y se reutiliza su Drive ID, sin duplicarlo.
-- El suplemento TUTROCITO 20261245196 de 60,45 EUR sigue pendiente, sin gasto. Las demás adquisiciones mantienen su tratamiento pendiente de amortización.
-- ACTIVA es la agencia (GRUPO EMPRESARIAL E5E, S.L.); reclasificar su comisión a Office sin cambiar importes ni período. JOSEL, S.L.U. (B08236127) es el arrendador; su factura FD/561/26 corresponde a febrero de 2027. No cargar depósitos ni ese alquiler a diciembre.
+- Proveedores siempre en MAYÚSCULAS en BD y PyG. Facturas con formato `PROVEEDOR_AAAAMMDD_NUMEROFACTURA.pdf`, usando fecha real de emisión e `invoice_ingestion.build_final_name`.
+- Adrià reclasifica las compras de oficina que estaban en Amortization a `OPEX > Office`, como gasto directo. Esta instrucción sustituye el tratamiento pendiente de amortización de esas compras y la anterior exclusión del suplemento de TUTROCITO. Los proveedores AMAZON, BOUTIQUETABLERO, CREATE, IKEA, MEDIAMARKT, PCCOMPONENTES, SKLUM, SWEEEK, THEMASIE y TUTROCITO van a `expenses/opex/office`.
+- Noviembre de 2026: ACTIVA 2026/097 (neto 1.570,91 EUR) y primera TUTROCITO 20261143987 (neto 173,62 EUR; IVA 36,45 EUR; total 210,07 EUR).
+- Diciembre de 2026: PCCOMPONENTES 12026509376, MEDIAMARKT E601-B001260000114242 y E601-B001260000114243, y suplemento TUTROCITO 20261245196, según sus fechas de emisión. No volver a agrupar estos originales en noviembre.
+- Originales de estas compras en `Artesta Store, S.L/AAAA/AAAAMM/expenses/opex/office`, con el mismo Drive ID. Una confirmación de pedido no sustituye a la factura. Los demás proveedores quedan a cero hasta disponer de su factura.
+- Las facturas completas de MEDIAMARKT de 03/12/2026 sustituyen a las simplificadas; las simplificadas se conservan en `superseded` y nunca se suman como nuevas compras.
+- ACTIVA es la agencia (GRUPO EMPRESARIAL E5E, S.L.); JOSEL, S.L.U. (B08236127) es el arrendador. Su factura FD/561/26 corresponde a febrero de 2027: no cargar ese alquiler ni depósitos a diciembre de 2026.
