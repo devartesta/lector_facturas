@@ -34,3 +34,10 @@
   queda a cero hasta que se apruebe el plan. Mantener sin alta los proveedores desconocidos.
 - Las facturas completas de MediaMarkt de 03/12/2026 sustituyen a las simplificadas;
   estas se conservan en `superseded` y nunca se suman como nuevas compras.
+
+## Office — instrucción expresa de Adrià del 09/12/2026
+
+- Nueva categoría `OPEX > Office` para alquiler y gastos de oficina. Proveedores en MAYÚSCULAS.
+- Excepción aprobada: TUTROCITO 20261143987 (emisión 27/11/2026; neto 173,62 EUR; IVA 36,45 EUR; total 210,07 EUR) se imputa en diciembre de 2026 a Office. Se conserva el original en la carpeta documental de amortization de noviembre y se reutiliza su Drive ID, sin duplicarlo.
+- El suplemento TUTROCITO 20261245196 de 60,45 EUR sigue pendiente, sin gasto. Las demás adquisiciones mantienen su tratamiento pendiente de amortización.
+- ACTIVA es la agencia (GRUPO EMPRESARIAL E5E, S.L.); reclasificar su comisión a Office sin cambiar importes ni período. JOSEL, S.L.U. (B08236127) es el arrendador; su factura FD/561/26 corresponde a febrero de 2027. No cargar depósitos ni ese alquiler a diciembre.

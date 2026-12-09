@@ -156,7 +156,7 @@ def _aggregate_all(
             c, a = fx.convert(amount=row.amount_net, source_currency=row.currency, reporting_currency="EUR", yyyymm=row.yyyymm)
             sl_amounts[(row.yyyymm, "services_ext")] += c.amount_reporting; fx_audit.append(a)
         for row in b.expense_rows:
-            if row.subcategory in {"manufacturing", "logistics", "royalties", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos"}:
+            if row.subcategory in {"manufacturing", "logistics", "royalties", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos"}:
                 c, a = fx.convert(amount=row.amount_net, source_currency=row.currency, reporting_currency="EUR", yyyymm=row.yyyymm)
                 sl_amounts[(row.yyyymm, row.subcategory)] += c.amount_reporting; fx_audit.append(a)
         for row in b.payment_fee_rows:
@@ -325,6 +325,7 @@ _ROWS: list[tuple[str, str, int, str]] = [
     ("technology",              "Technology",                                2, "section"),
     ("travel_expenses",         "Travel & Expenses",                          2, "section"),
     ("amortization",            "Amortization",                               2, "section"),
+    ("office",            "Office",                               2, "section"),
     ("otros_gastos",            "Uncategorized Expenses",                    2, "section"),
     ("diferencias_divisas",     "Currency Adjustment",                       1, "section"),
     ("profit",                  "PROFIT",                                    0, "kpi"),
@@ -433,6 +434,7 @@ def _write_col_formulas(ws, col: str, row_map: dict[str, int]) -> None:
     ws[f"{col}{rm['technology']}"]      = f"={sl('technology')}+{ltd('technology')}+{inc('technology')}"
     ws[f"{col}{rm['travel_expenses']}"] = f"={sl('travel_expenses')}"
     ws[f"{col}{rm['amortization']}"] = f"={sl('amortization')}"
+    ws[f"{col}{rm['office']}"] = f"={sl('office')}"
     ws[f"{col}{rm['otros_gastos']}"]    = f"={sl('otros_gastos')}+{ltd('otros_gastos')}+{inc('otros_gastos')}"
     ws[f"{col}{rm['diferencias_divisas']}"] = (
         f"={sl('diferencias_divisas')}+{ltd('diferencias_divisas')}+{inc('diferencias_divisas')}"
@@ -447,7 +449,7 @@ def _write_col_formulas(ws, col: str, row_map: dict[str, int]) -> None:
     )
     ws[f"{col}{rm['opex']}"] = (
         f"={col}{rm['marketing']}+{col}{rm['staff']}+{col}{rm['administration']}"
-        f"+{col}{rm['technology']}+{col}{rm['travel_expenses']}+{col}{rm['amortization']}+{col}{rm['otros_gastos']}"
+        f"+{col}{rm['technology']}+{col}{rm['travel_expenses']}+{col}{rm['amortization']}+{col}{rm['office']}+{col}{rm['otros_gastos']}"
     )
     ws[f"{col}{rm['expenses']}"]  = f"={col}{rm['cogs']}+{col}{rm['opex']}"
     ws[f"{col}{rm['gross_margin']}"] = f"={col}{rm['product_sales']}-{col}{rm['manufacturing']}"

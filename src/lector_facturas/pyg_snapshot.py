@@ -206,6 +206,8 @@ def _build_sl_snapshot(
                     detail_code = f"administration_{row.supplier_code.lower()}_{row.detail.lower().replace(' ', '_')}"
                     _add_amount(base_maps, detail_code, row.yyyymm, base_value)
                     _add_amount(eur_maps, detail_code, row.yyyymm, eur_value)
+            elif row.subcategory == "office":
+                code = f"office_{row.supplier_code.lower()}"
             elif row.subcategory == "amortization":
                 code = f"amortization_{row.supplier_code.lower()}"
             elif row.subcategory == "travel_expenses":
@@ -329,6 +331,8 @@ def _build_sl_snapshot(
         *[_RowDef(f"travel_expenses_{supplier.lower()}", supplier, 3, "detail", "travel_expenses", "detail") for supplier in groups["travel_expenses"]],
         _RowDef("amortization", "Amortization", 2, "section", "opex", "section", True),
         *[_RowDef(f"amortization_{supplier.lower()}", supplier, 3, "detail", "amortization", "detail") for supplier in groups["amortization"]],
+        _RowDef("office", "Office", 2, "section", "opex", "section", True),
+        *[_RowDef(f"office_{supplier.lower()}", supplier, 3, "detail", "office", "detail") for supplier in groups["office"]],
         _RowDef("otros_gastos_group", "Uncategorized Expenses", 2, "section", "opex", "section", True),
         _RowDef("otros_gastos", "Uncategorized Expenses", 3, "detail", "otros_gastos_group", "detail"),
         _RowDef("diferencias_divisas_group", "Currency Adjustment", 1, "section", "expenses", "section", True),
@@ -375,9 +379,10 @@ def _build_sl_snapshot(
             "technology": ("sum_children",),
             "travel_expenses": ("sum_children",),
             "amortization": ("sum_children",),
+            "office": ("sum_children",),
             "otros_gastos_group": ("sum_children",),
             "diferencias_divisas_group": ("sum_children",),
-            "opex": ("sum_codes", ("marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group")),
+            "opex": ("sum_codes", ("marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos_group")),
             "expenses": ("sum_codes", ("cogs", "opex")),
             "profit": ("subtract_many", "turnover", ("cogs", "opex", "diferencias_divisas_group")),
             "profit_pct": ("ratio", "profit", "product_sales"),
@@ -802,7 +807,7 @@ def _build_consolidated_snapshot(*, months: list[str], database_url: str, settin
             month,
             (load("manufacturing", month, "sl") - load("manufacturing_bbvacnc", month, "sl")) + load("manufacturing", month, "ltd") + load("manufacturing", month, "inc"),
         )
-        for key in ("logistics", "payment_fees", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group", "diferencias_divisas_group"):
+        for key in ("logistics", "payment_fees", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos_group", "diferencias_divisas_group"):
             sl_value = load(key, month, "sl")
             _set_amount(base_maps, key, month, sl_value + load(key, month, "ltd") + load(key, month, "inc"))
         _set_amount(base_maps, "royalties", month, load("royalties_total", month, "sl"))
@@ -864,6 +869,7 @@ def _build_consolidated_snapshot(*, months: list[str], database_url: str, settin
         _RowDef("technology", "Technology", 2, "section", "opex", "section"),
         _RowDef("travel_expenses", "Travel & Expenses", 2, "section", "opex", "section"),
         _RowDef("amortization", "Amortization", 2, "section", "opex", "section"),
+        _RowDef("office", "Office", 2, "section", "opex", "section"),
         _RowDef("otros_gastos_group", "Uncategorized Expenses", 2, "section", "opex", "section"),
         _RowDef("diferencias_divisas_group", "Currency Adjustment", 1, "section", "expenses", "section"),
         _RowDef("profit", "PROFIT", 0, "metric", None, "kpi"),
@@ -887,7 +893,7 @@ def _build_consolidated_snapshot(*, months: list[str], database_url: str, settin
             "gross_margin_pct": ("ratio", "gross_margin", "product_sales"),
             "contributive_margin": ("diff", "product_sales", "cogs"),
             "contributive_margin_pct": ("ratio", "contributive_margin", "product_sales"),
-            "opex": ("sum_codes", ("marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group")),
+            "opex": ("sum_codes", ("marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos_group")),
             "expenses": ("sum_codes", ("cogs", "opex")),
             "profit": ("subtract_many", "turnover", ("cogs", "opex", "diferencias_divisas_group")),
             "profit_pct": ("ratio", "profit", "product_sales"),

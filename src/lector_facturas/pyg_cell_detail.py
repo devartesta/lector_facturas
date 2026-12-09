@@ -355,7 +355,7 @@ def _build_consolidated_items(*, row_code: str, selected_months: tuple[str, ...]
         items.extend(_build_simple_company_items(company="inc", row_code="administration", selected_months=selected_months, database_url=database_url, reporting_currency=INC_REPORTING_CURRENCY, collect_bundle=collect_pyg_inc_data, expense_mapper=map_inc_expense_subcategory, sales_markets=INC_DEFAULT_SALES_MARKETS, manufacturing_lines=INC_DEFAULT_MANUFACTURING_LINES, logistics_lines=INC_DEFAULT_LOGISTICS_LINES, payment_fee_lines=INC_DEFAULT_PAYMENT_FEE_LINES, shared_service_lines=INC_DEFAULT_SHARED_SERVICE_LINES, administration_lines=INC_DEFAULT_ADMIN_LINES, technology_lines=INC_DEFAULT_TECH_LINES))
         return tuple(items)
 
-    if row_code in {"marketing", "staff", "travel_expenses", "amortization"}:
+    if row_code in {"marketing", "staff", "travel_expenses", "amortization", "office"}:
         return _build_sl_items(row_code=row_code, selected_months=selected_months, database_url=database_url)
 
     if row_code == "royalties":
@@ -367,7 +367,7 @@ def _build_consolidated_items(*, row_code: str, selected_months: tuple[str, ...]
 def _matches_sl_expense_row(*, row_code: str, supplier_code: str, detail: str, subcategory: str) -> bool:
     supplier_key = supplier_code.lower()
     detail_key = _normalize_detail(detail)
-    if row_code in {"manufacturing", "logistics", "royalties", "payment_fees", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group", "otros_gastos", "diferencias_divisas_group", "diferencias_divisas"}:
+    if row_code in {"manufacturing", "logistics", "royalties", "payment_fees", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos_group", "otros_gastos", "diferencias_divisas_group", "diferencias_divisas"}:
         if row_code == "otros_gastos_group":
             return subcategory == "otros_gastos"
         if row_code == "diferencias_divisas_group":
@@ -379,6 +379,8 @@ def _matches_sl_expense_row(*, row_code: str, supplier_code: str, detail: str, s
         return subcategory == "logistics" and supplier_key == row_code.removeprefix("logistics_")
     if row_code.startswith("staff_"):
         return subcategory == "staff" and supplier_key == row_code.removeprefix("staff_")
+    if row_code.startswith("office_"):
+        return subcategory == "office" and supplier_key == row_code.removeprefix("office_")
     if row_code.startswith("amortization_"):
         return subcategory == "amortization" and supplier_key == row_code.removeprefix("amortization_")
     if row_code.startswith("travel_expenses_"):
@@ -409,7 +411,7 @@ def _matches_sl_expense_row(*, row_code: str, supplier_code: str, detail: str, s
 def _matches_simple_expense_row(*, row_code: str, supplier_code: str, detail: str, subcategory: str) -> bool:
     supplier_key = supplier_code.lower()
     del detail
-    if row_code in {"manufacturing", "logistics", "shared_services", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group", "otros_gastos", "diferencias_divisas_group", "diferencias_divisas"}:
+    if row_code in {"manufacturing", "logistics", "shared_services", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos_group", "otros_gastos", "diferencias_divisas_group", "diferencias_divisas"}:
         if row_code == "otros_gastos_group":
             return subcategory == "otros_gastos"
         if row_code == "diferencias_divisas_group":
@@ -424,7 +426,7 @@ def _matches_simple_expense_row(*, row_code: str, supplier_code: str, detail: st
 def _supports_detail(*, company: PygCompany, row_code: str) -> bool:
     if company == "consolidado":
         return (
-            row_code in {"marketplaces", "supplies", "supplies_rever", "services", "manufacturing", "logistics", "royalties", "payment_fees", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group", "diferencias_divisas_group"}
+            row_code in {"marketplaces", "supplies", "supplies_rever", "services", "manufacturing", "logistics", "royalties", "payment_fees", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos_group", "diferencias_divisas_group"}
             or row_code in {f"marketplace_{code.lower()}" for code in DEFAULT_MARKETPLACE_CODES}
         )
     if company == "sl":
@@ -434,11 +436,11 @@ def _supports_detail(*, company: PygCompany, row_code: str) -> bool:
             or row_code in {"supplies", "supplies_rever"}
             or row_code == "services"
             or row_code.startswith("service_")
-            or row_code in {"manufacturing", "logistics", "royalties", "royalties_total", "payment_fees", "marketing", "marketing_metaads", "marketing_googleads", "staff", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group", "otros_gastos", "diferencias_divisas_group", "diferencias_divisas"}
-            or row_code.startswith(("manufacturing_", "logistics_", "payment_fee_", "marketing_metaads_", "marketing_googleads_", "staff_", "administration_", "technology_", "travel_expenses_", "amortization_"))
+            or row_code in {"manufacturing", "logistics", "royalties", "royalties_total", "payment_fees", "marketing", "marketing_metaads", "marketing_googleads", "staff", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos_group", "otros_gastos", "diferencias_divisas_group", "diferencias_divisas"}
+            or row_code.startswith(("manufacturing_", "logistics_", "payment_fee_", "marketing_metaads_", "marketing_googleads_", "staff_", "administration_", "technology_", "travel_expenses_", "amortization_", "office_"))
         )
     return (
-        row_code in {"manufacturing", "logistics", "payment_fees", "shared_services", "administration", "technology", "travel_expenses", "amortization", "otros_gastos_group", "otros_gastos", "diferencias_divisas_group", "diferencias_divisas", "marcos_consumed"}
+        row_code in {"manufacturing", "logistics", "payment_fees", "shared_services", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos_group", "otros_gastos", "diferencias_divisas_group", "diferencias_divisas", "marcos_consumed"}
         or row_code.startswith(("manufacturing_", "logistics_", "payment_fee_", "shared_services_", "administration_", "technology_"))
     )
 
