@@ -16,7 +16,23 @@ from lector_facturas.payment_reconciliation import build_reconciliation
 from lector_facturas.payment_reconciliation_workbook import build_reconciliation_workbook
 from lector_facturas.folder_structure import ENTITY_ALIASES
 from lector_facturas.supply_stock import refresh_frame_consumption_month
-from lector_facturas.period_lock import get_period_freeze, is_sales_period_closed
+from lector_facturas.period_lock import is_period_frozen, is_sales_period_closed
+
+
+def _publish_open_report(client, database_url, company, period, folder_id, name, existing, content):
+    """Recheck after generation: the report may have crossed the cutoff."""
+    if len(existing) > 1:
+        raise ValueError(f"Multiple Drive publications for {name}; manual review required")
+    if existing and is_file_read_only(client.get_file(str(existing[0]["id"]))):
+        raise ValueError(f"Drive publication locked: {name}")
+    if _is_sales_period_frozen(database_url=database_url, company_code=company, period_yyyymm=period):
+        raise ValueError(f"Sales period {company}/{period} is closed; cannot publish {name}")
+    if existing:
+        return client.update_workbook(file_id=str(existing[0]["id"]), content=content)
+    return client.upload_file(
+        name=name, parent_id=folder_id, content=content,
+        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
 
 def _audited_sales_report_unchanged(previous: bytes, generated: bytes) -> bool:
@@ -747,13 +763,8 @@ def sync_payment_reconciliation_to_drive(
             paypal_amount_diff=len(report.paypal.amount_diff),
         )
 
-    for item in existing:
-        client.trash_file(file_id=str(item["id"]))
-    created = client.upload_file(
-        name=file_name,
-        parent_id=target_folder_id,
-        content=content,
-        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    created = _publish_open_report(
+        client, database_url, company_code, period_yyyymm, target_folder_id, file_name, existing, content
     )
 
     return PaymentReconciliationSyncResult(
@@ -812,6 +823,10 @@ def sync_gestoria_to_drive(
         raise RuntimeError("DATABASE_URL is not configured.")
 
     from lector_facturas.gestoria_workbook import collect_gestoria_data, build_gestoria_workbook
+
+    if not is_sales_period_closed(period_yyyymm):
+        from lector_facturas.sales_month_close import preserve_closed_sales_year
+        preserve_closed_sales_year(database_url=database_url, company=company_code.upper(), year=int(period_yyyymm[:4]))
 
     if not _is_sales_period_frozen(database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm):
         import psycopg
@@ -926,13 +941,8 @@ def sync_gestoria_to_drive(
             n_detalle_rows=len(report.detalle_rows),
         )
 
-    for item in existing:
-        client.trash_file(file_id=str(item["id"]))
-    created = client.upload_file(
-        name=file_name,
-        parent_id=target_folder_id,
-        content=content,
-        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    created = _publish_open_report(
+        client, database_url, company_code, period_yyyymm, target_folder_id, file_name, existing, content
     )
 
     return GestoriaSyncResult(
@@ -993,11 +1003,11 @@ def _is_sales_period_frozen(*, database_url: str, company_code: str, period_yyyy
     from psycopg.rows import dict_row
 
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
-        return get_period_freeze(
+        return is_period_frozen(
             conn,
             company_code=company_code.upper(),
             period_yyyymm=period_yyyymm,
-        ) is not None
+        )
 
 
 def _refresh_frame_stock_month(

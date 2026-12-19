@@ -26,3 +26,33 @@ El día 2 a las 04:00 Europe/Madrid está programada en este chat una auditoría
 de solo lectura por sociedad: PyG web y Excel, ventas, conciliación y extractos,
 derechos de cobro, liquidaciones, comisiones y consolidado. Guarda un informe
 con diferencias al céntimo y sus casos. No modifica cierres ni envía correos.
+
+## Controles de ventas y logística
+
+- El lote de ventas de `daily-data-batch` comprueba la fecha de Madrid y las
+  capturas antes de cada intento y antes del commit. Ejecuta las consultas y
+  los controles en una transacción. Si falla un control, llega el cierre o
+  cambia la huella de las capturas, se descarta la transacción completa.
+  Los SQL mensuales rechazan meses cerrados incluso fuera del programador.
+  El paso 008 instala protecciones en las tablas de trabajo, el histórico
+  compartido y las capturas. No ejecutar DDL manual sobre esas tablas.
+- Un mes cerrado se lee de la captura también en conciliación y en los
+  cobros manuales. Si falta una captura mensual obligatoria, recuperar solo
+  el Excel publicado y validado. Al cambiar de año se incluye diciembre.
+  El botón de regenerar no puede publicar un informe o conciliación cerrados.
+- Un reembolso de SL tardío confirmado en EUR se registra como movimiento
+  nuevo en el primer periodo abierto, no como corrección del cerrado.
+  Se descuenta lo ya abonado según cierres consecutivos y se conserva la
+  evidencia de las transacciones en `shopify.refund_balance_sl`. Los pendientes
+  no se descuentan. Sin cierres consecutivos o con saldo ambiguo, revisar.
+- Solo SL: en el periodo abierto, cada actualización del informe trae
+  la última asignación de producción por SKU de Matrixfy y los envíos GLS/UPS.
+  Se excluyen pruebas y propuestas retenidas. Un pedido mantiene una sola
+  fila en Detail y su tipo aplicado. Summary desglosa por fábrica, país y tipo;
+  los pedidos mixtos cuentan en cada fábrica, pero una sola vez en el total.
+  El reparto usa el valor de los artículos tras descuentos, con el residuo
+  de céntimos en la mayor participación. Sin base de reparto no se inventan
+  ponderaciones. Las fechas son de Madrid: se muestra la última entrega si
+  todos los envíos están completos y no hay retorno; si no, queda vacía.
+  Los datos logísticos se conservan tal como se publicaron. No se completan
+  fechas después del cierre, tampoco cuando llega un tracking más reciente.

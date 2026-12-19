@@ -4303,6 +4303,8 @@ class ReviewStore:
         ]
 
     def _list_manual_open_orders_db(self, *, company_code: str, period_yyyymm: str) -> list[dict[str, Any]]:
+        from lector_facturas.sales_month_close import accounting_history_sql
+        from lector_facturas.period_lock import is_sales_period_closed
         currency_map = {"SL": "EUR", "LTD": "GBP", "INC": "USD"}
         currency = currency_map.get(company_code, "")
         if len(period_yyyymm) != 6 or not period_yyyymm.isdigit():
@@ -4313,16 +4315,24 @@ class ReviewStore:
         detalle_table = f"finance.informe_vat_gestorias_detalle_{period_yyyymm}"
         ventas_table = f"shopify.ventas_{period_yyyymm}"
         with self._connect() as conn:
+            frozen = conn.execute(
+                "SELECT 1 FROM finance.sales_period_freezes WHERE company_code=%s AND period_yyyymm=%s",
+                (company_code, period_yyyymm),
+            ).fetchone()
+            if frozen:
+                detalle_table = ventas_table = "(SELECT * FROM history WHERE order_month_yyyymm='" + period_yyyymm + "')"
+            elif is_sales_period_closed(period_yyyymm):
+                raise ValueError(f"Missing published sales for {company_code}/{period_yyyymm}")
             rows = conn.execute(
                 f"""
-                WITH manual_rows AS (
+                WITH history AS ({accounting_history_sql(company_code)}), manual_rows AS (
                     SELECT
                         order_name,
                         order_month_yyyymm,
                         order_date::text AS order_date,
                         shown_gross_presentment,
                         tags
-                    FROM finance.informe_vat_gestorias_detalle
+                    FROM history
                     WHERE order_month_yyyymm <= %s
                       AND payment_currency = %s
                       AND shown_gross_presentment <> 0

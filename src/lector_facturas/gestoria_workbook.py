@@ -398,6 +398,10 @@ def collect_gestoria_data(
                 ]
                 resumen_rows = _build_summary_from_detail(detalle_rows)
 
+        if company_code.upper() == "SL" and not frozen:
+            from lector_facturas.sales_dispatch import enrich_dispatch
+            enrich_dispatch(conn, detalle_rows)
+
         fees_by_order: dict[str, Decimal] = {}
         monthly_total_fee: Decimal = Decimal("0")
         if region == "US" and detalle_rows:
@@ -755,6 +759,28 @@ def _add_summary_sheet(wb: Workbook, data: GestoriaReportData, month_label: str)
               font=WHITE_BOLD, fill=HEADER_FILL, align=RIGHT, fmt=MONEY_FMT)
     _cell(row, COL_STATUS, None, font=WHITE_BOLD, fill=HEADER_FILL, align=CENTER)
 
+    if data.company_code == "SL" and any("factory" in r for r in data.detalle_rows):
+        from lector_facturas.sales_dispatch import factory_totals
+
+        row += 2
+        ws.merge_cells(f"A{row}:I{row}")
+        _cell(row, 1, "Por fábrica · Un pedido puede incluir varias fábricas. El total cuenta pedidos únicos.",
+              font=WHITE_BOLD, fill=HEADER_FILL, align=LEFT)
+        row += 1
+        ws.merge_cells(f"A{row}:B{row}")
+        for col, label in enumerate(["Fábrica", None, "País", "IVA aplicado", "Pedidos", "Bruto", "IVA", "Neto"], 1):
+            if label:
+                _cell(row, col, label, font=BOLD, fill=COL_HDR_FILL, align=CENTER)
+        for (factory, country, rate), values in factory_totals(data.detalle_rows):
+            row += 1
+            ws.merge_cells(f"A{row}:B{row}")
+            _cell(row, 1, factory, font=NORMAL, align=LEFT)
+            _cell(row, 3, country, font=NORMAL, align=CENTER)
+            _cell(row, 4, float(rate), font=NORMAL, align=CENTER, fmt="0.00%")
+            _cell(row, 5, values[0], font=NORMAL, align=CENTER)
+            for col, value in enumerate(values[1:], 6):
+                _cell(row, col, float(value), font=NORMAL, align=RIGHT, fmt=MONEY_FMT)
+
 
 # ---------------------------------------------------------------------------
 # Detail sheet
@@ -765,6 +791,7 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
 
     has_fees = data.region == "US"
     has_accounting_notes = any(r.get("_accounting_note") for r in data.detalle_rows)
+    dispatch = data.company_code == "SL" and any("factory" in r for r in data.detalle_rows)
 
     # Column widths — base 14 columns; add one fee column (12) for INC after Net
     base_widths = [12, 16, 7, 8, 10, 10, 10, 14, 14, 14, 12, 22, 8, 8]
@@ -773,6 +800,8 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
         col_widths = base_widths[:10] + [12] + base_widths[10:]
     else:
         col_widths = base_widths
+    if dispatch:
+        col_widths += [37, 22, 23, 31, 51]
     if has_accounting_notes:
         col_widths = col_widths + [70]
     for idx, w in enumerate(col_widths, 1):
@@ -866,6 +895,8 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
         "Hannun",
         "Rever",
     ]
+    if dispatch:
+        col_headers += ["Fábrica", "Fecha de entrega", "Fecha de cancelación", "Cancelación", "Valor de artículos por fábrica (pedidos mixtos)"]
     if has_accounting_notes:
         col_headers.append("Accounting note")
     for col, hdr in enumerate(col_headers, 1):
@@ -957,6 +988,20 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
         _cell(row, COL_GW,  gateways,    font=NORMAL, fill=fill, align=LEFT)
         _cell(row, COL_HAN, hannun_flag, font=NORMAL, fill=fill, align=CENTER)
         _cell(row, COL_REV, rever_flag,  font=NORMAL, fill=fill, align=CENTER)
+        if dispatch:
+            _cell(row, 15, r.get("factory"), font=NORMAL, fill=fill, align=LEFT)
+            for col, key in [(16, "delivered_on"), (17, "cancelled_on")]:
+                day = datetime.fromisoformat(r[key]).date() if r.get(key) else None
+                _cell(row, col, day, font=NORMAL, fill=fill, align=CENTER, fmt="dd/mm/yyyy")
+            if r.get("cancelled_on") and r.get("order_date"):
+                original = datetime.strptime(str(r["order_date"]), "%d/%m/%Y")
+                cancelled = datetime.fromisoformat(r["cancelled_on"])
+                months = (cancelled.year-original.year)*12 + cancelled.month-original.month
+                label = {0: "Mismo mes", 1: "Mes siguiente"}.get(months, "Otro mes")
+                _cell(row, 18, label, font=NORMAL, fill=fill, align=LEFT)
+            weights = r.get("factory_weights") or {}
+            breakdown = " | ".join(f"{k}: {weights[k]}" for k in sorted(weights))
+            _cell(row, 19, breakdown or None, font=NORMAL, fill=fill, align=LEFT)
         if has_accounting_notes:
             note = r.get("_accounting_note") or ""
             _cell(row, NCOLS, note, font=NORMAL, fill=fill, align=LEFT_WRAP)

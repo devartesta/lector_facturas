@@ -168,6 +168,15 @@ class GoogleDriveClient:
             content_type=f"multipart/related; boundary={boundary}",
         )
 
+    def update_workbook(self, *, file_id: str, content: bytes) -> dict[str, object]:
+        """Create a Drive revision in place; a failed upload leaves the original intact."""
+        return self._request_json(
+            "PATCH",
+            f"https://www.googleapis.com/upload/drive/v3/files/{file_id}?uploadType=media&fields=id,name,webViewLink&supportsAllDrives=true",
+            payload_bytes=content,
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
     def download_file_bytes(self, *, file_id: str) -> bytes:
         access_token = refresh_google_access_token(self.config.oauth)
         request = Request(

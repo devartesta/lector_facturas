@@ -29,6 +29,37 @@ COMPANIES = {
 MONTHLY_CLOSE_START_PERIOD = "202611"
 
 
+def accounting_history_sql(company: str, *, snapshots_only: bool = False) -> str:
+    """Accounting side of reconciliations: never mix frozen and live rows for a month."""
+    currency = COMPANIES[company][1]
+    live = "" if snapshots_only else f"""
+        UNION ALL
+        SELECT d.order_month_yyyymm, d.order_name, d.order_date::text, d.shipping_country_code,
+               d.payment_currency, d.payment_gateway_names, d.is_hannun_tag, d.is_rever_tag,
+               d.tax_rate, d.shown_gross_presentment, d.shown_tax_presentment, d.shown_net_presentment, d.tags
+        FROM finance.informe_vat_gestorias_detalle d
+        WHERE d.payment_currency='{currency}'
+          AND NOT EXISTS (SELECT FROM published f WHERE f.period_yyyymm=d.order_month_yyyymm)
+          AND (d.order_month_yyyymm < '{MONTHLY_CLOSE_START_PERIOD}' OR
+               d.order_month_yyyymm >= to_char((CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')
+                                             - interval '1 day','YYYYMM'))
+    """
+    return f"""
+        WITH published AS (
+            SELECT period_yyyymm, detail_rows FROM finance.sales_period_freezes WHERE company_code='{company}'
+        )
+        SELECT f.period_yyyymm AS order_month_yyyymm, r.order_name, r.order_date, r.shipping_country_code,
+               '{currency}'::text AS payment_currency, r.payment_gateway_names,
+               coalesce(r.is_hannun_tag,0) AS is_hannun_tag, coalesce(r.is_rever_tag,0) AS is_rever_tag,
+               r.tax_rate, r.shown_gross_presentment, r.shown_tax_presentment, r.shown_net_presentment, r.tags
+        FROM published f CROSS JOIN LATERAL jsonb_to_recordset(f.detail_rows) r(
+            order_name text, order_date text, shipping_country_code text, payment_gateway_names jsonb,
+            is_hannun_tag int, is_rever_tag int, tax_rate numeric, shown_gross_presentment numeric,
+            shown_tax_presentment numeric, shown_net_presentment numeric, tags text)
+        {live}
+    """
+
+
 def published_sales_detail(payload: bytes, *, company: str, period: str) -> list[dict]:
     """Read exact published cents, checking Summary against the full Detail."""
     currency = COMPANIES[company][1]
@@ -63,6 +94,16 @@ def published_sales_detail(payload: bytes, *, company: str, period: str) -> list
                 if data.get(label) is None:
                     raise ValueError(f"Missing published {label} for {name}")
                 row[field] = money(data[label])
+            if company == "SL" and "Fábrica" in data:
+                row["factory"] = data["Fábrica"]
+                for key, label in [("delivered_on","Fecha de entrega"), ("cancelled_on","Fecha de cancelación")]:
+                    day = data.get(label)
+                    row[key] = day.strftime("%Y-%m-%d") if day else None
+                parts = data.get("Valor de artículos por fábrica (pedidos mixtos)")
+                row["factory_weights"] = dict(p.rsplit(": ", 1) for p in parts.split(" | ")) if parts else {}
+                for weight in row["factory_weights"].values():
+                    if not Decimal(weight).is_finite():
+                        raise ValueError(f"Invalid factory allocation for {name}")
             rows.append(row)
         if len({r["order_name"] for r in rows}) != len(rows):
             raise ValueError("Published sales contain duplicate order names")
@@ -117,14 +158,14 @@ def preserve_closed_sales_period(*, database_url: str, company: str, period: str
 
 def preserve_closed_sales_year(*, database_url: str, company: str, year: int) -> None:
     """Recover only missing closes; existing immutable snapshots take priority."""
+    # January must pick up December even when only the new year's PYG is requested.
+    # A missing work table does not mean the published month can be skipped.
+    expected = [f"{year-1}12"] + [f"{year}{month:02d}" for month in range(1,13)]
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
-        periods = conn.execute(
-            "SELECT right(tablename,6) AS period FROM pg_tables "
-            "WHERE schemaname='finance' AND tablename ~ %s "
-            "AND NOT EXISTS (SELECT 1 FROM finance.sales_period_freezes f "
-            "WHERE f.company_code=%s AND f.period_yyyymm=right(tablename,6)) ORDER BY 1",
-            (f"^informe_vat_gestorias_detalle_{year}[0-9]{{2}}$", company),
-        ).fetchall()
-    for row in periods:
-        if row["period"] >= MONTHLY_CLOSE_START_PERIOD and is_sales_period_closed(row["period"]):
-            preserve_closed_sales_period(database_url=database_url, company=company, period=row["period"])
+        captured = {r["period_yyyymm"] for r in conn.execute(
+            "SELECT period_yyyymm FROM finance.sales_period_freezes "
+            "WHERE company_code=%s AND period_yyyymm=ANY(%s)", (company, expected)
+        )}
+    for period in expected:
+        if period >= MONTHLY_CLOSE_START_PERIOD and period not in captured and is_sales_period_closed(period):
+            preserve_closed_sales_period(database_url=database_url, company=company, period=period)

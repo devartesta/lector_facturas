@@ -485,8 +485,23 @@ def build_reconciliation(
         )
 
     from lector_facturas.inc_sales_accounting import exchange_families, group_exchange_entries
+    from lector_facturas.sales_month_close import accounting_history_sql, preserve_closed_sales_period
+
+    preserve_closed_sales_period(database_url=database_url, company=company_code, period=period_yyyymm)
 
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
+        if conn.execute(
+            "SELECT 1 FROM finance.sales_period_freezes WHERE company_code=%s AND period_yyyymm=%s",
+            (company_code, period_yyyymm),
+        ).fetchone():
+            # Same five bindings as the open-period CTE. No live dates or amounts.
+            preferred_detail_cte = f"""
+                request AS (SELECT %s::text AS period, %s::text, %s::text, %s::text, %s::text),
+                preferred_detail_rows AS (
+                    SELECT * FROM ({accounting_history_sql(company_code, snapshots_only=True)}) h
+                    WHERE order_month_yyyymm=(SELECT period FROM request)
+                )"""
+            ventas_table = "preferred_detail_rows"
         exchange_groups = exchange_families(conn.execute(
             "SELECT raw_json->>'name' AS order_name, raw_json->>'note' AS note "
             "FROM shopify.json_orders WHERE raw_json->>'note' ILIKE '%exchange%'"
@@ -1010,7 +1025,7 @@ def build_reconciliation(
                         m.shipping_country_code,
                         m.payment_currency,
                         m.shown_gross_presentment
-                    FROM finance.informe_vat_gestorias_detalle m
+                    FROM ({accounting_history_sql(company_code)}) m
                     WHERE m.order_month_yyyymm <> %s
                       AND m.order_name = ANY(%s)
                       AND m.payment_currency = %s

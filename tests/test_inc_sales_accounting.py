@@ -45,6 +45,7 @@ def test_rever_requires_payout_and_refresh_is_idempotent(monkeypatch):
                 ("informe_vat_gestorias_detalle", "finance.informe_vat_gestorias_detalle"),
                 ("ventas_202610", "shopify.ventas_202610"),
                 ("ventas_pyg", "finance.ventas_pyg"),
+                ("sales_period_freezes", "finance.sales_period_freezes"),
             ]:
                 conn.execute(f"CREATE TABLE {schema}.{name} (LIKE {model} INCLUDING DEFAULTS)")
             conn.execute(f"CREATE TABLE {schema}.shopify_payout_transactions "

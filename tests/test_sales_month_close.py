@@ -86,6 +86,32 @@ def test_snapshot_recovery_is_idempotent_in_isolated_database(monkeypatch):
             conn.rollback()
 
 
+def test_deadline_crossed_while_generating_never_publishes(monkeypatch):
+    import lector_facturas.pyg_sync as sync
+    client = Mock()
+    client.get_file.return_value = {"id":"existing"}
+    monkeypatch.setattr(sync, "_is_sales_period_frozen", lambda **kw: True)
+    for existing in [[], [{"id":"existing"}]]:
+        with pytest.raises(ValueError, match="closed"):
+            sync._publish_open_report(client, "unused", "SL", "202612", "folder", "sales.xlsx", existing, b"")
+    client.trash_file.assert_not_called()
+    client.update_workbook.assert_not_called()
+    client.upload_file.assert_not_called()
+
+
+def test_new_year_captures_december_without_live_partition(monkeypatch):
+    import lector_facturas.sales_month_close as close
+    from unittest.mock import MagicMock
+    conn = MagicMock()
+    conn.__enter__.return_value.execute.return_value = []
+    monkeypatch.setattr(close.psycopg, "connect", lambda *a, **k: conn)
+    monkeypatch.setattr(close, "is_sales_period_closed", lambda period: period <= "202612")
+    preserve = Mock()
+    monkeypatch.setattr(close, "preserve_closed_sales_period", preserve)
+    close.preserve_closed_sales_year(database_url="unused", company="SL", year=2027)
+    preserve.assert_called_once_with(database_url="unused", company="SL", period="202612")
+
+
 def test_inc_closed_snapshot_overrides_mutable_import_totals(monkeypatch):
     import lector_facturas.inc_sales_accounting as inc
     monkeypatch.setattr(inc,'frozen_periods',lambda *a,**kw:{'202611'})

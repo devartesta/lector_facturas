@@ -2,7 +2,7 @@
 from typing import Any
 from decimal import Decimal
 import re
-from lector_facturas.period_lock import assert_sales_period_open, frozen_periods, get_period_freeze
+from lector_facturas.period_lock import assert_sales_period_open, frozen_periods, get_period_freeze, lock_unfrozen_sales_tables
 
 
 def exchange_families(orders: list[dict]) -> list[set[str]]:
@@ -124,12 +124,14 @@ def inc_sales_detail_sql(period: str) -> str:
 def restore_paid_rever_orders(conn: Any, period: str, company: str) -> None:
     """Restore paid originals omitted by tag-only imports, preserving other rows."""
     assert_sales_period_open(period)
+    lock_unfrozen_sales_tables(conn, period)
     query = payout_backed_sales_detail_sql(period, company)
     for table in [f"finance.informe_vat_gestorias_detalle_{period}", "finance.informe_vat_gestorias_detalle"]:
         conn.execute(
             f"INSERT INTO {table} SELECT s.* FROM ({query}) s WHERE NOT EXISTS "
             f"(SELECT 1 FROM {table} d WHERE d.order_name=s.order_name AND d.order_month_yyyymm=s.order_month_yyyymm)"
         )
+    assert_sales_period_open(period)
 
 
 def collect_inc_sales_totals(conn: Any, year: int) -> list[dict]:
@@ -163,6 +165,7 @@ def collect_inc_sales_totals(conn: Any, year: int) -> list[dict]:
 def refresh_inc_sales_period(conn: Any, period: str) -> None:
     """Materialize the same payout-backed scope used by every INC report."""
     assert_sales_period_open(period)
+    lock_unfrozen_sales_tables(conn, period)
     query = inc_sales_detail_sql(period)
     for operation in audit_inc_exchange_operations(conn, period):
         if abs(operation["difference"]) > Decimal("0.01"):
@@ -186,3 +189,4 @@ def refresh_inc_sales_period(conn: Any, period: str) -> None:
         "is_mirakl_tag,SUM(shown_tax_presentment),SUM(shown_gross_presentment),SUM(shown_net_presentment) "
         "FROM inc_sales_refresh GROUP BY 1,2,3,4,5,6"
     )
+    assert_sales_period_open(period)

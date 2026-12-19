@@ -13,7 +13,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from lector_facturas.period_lock import _ensure_period_lock_store, _jsonable, assert_sales_period_open
+from lector_facturas.period_lock import _ensure_period_lock_store, _jsonable, assert_sales_period_open, lock_unfrozen_sales_tables
 
 
 SCHEMA_SQL = """
@@ -204,11 +204,7 @@ def refresh_ltd_sales_period(conn: Any, period: str) -> None:
 
     query = payout_backed_sales_detail_sql(period, "LTD")
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"ltd-accounting:{period}",))
-    if conn.execute(
-        "SELECT 1 FROM finance.sales_period_freezes WHERE company_code='LTD' AND period_yyyymm=%s",
-        (period,),
-    ).fetchone():
-        raise ValueError(f"LTD sales period {period} is frozen")
+    lock_unfrozen_sales_tables(conn, period)
     conn.execute(f"CREATE TEMP TABLE ltd_sales_refresh ON COMMIT DROP AS {query}")
     for table in (f"finance.informe_vat_gestorias_detalle_{period}", "finance.informe_vat_gestorias_detalle"):
         conn.execute(
@@ -244,6 +240,7 @@ def refresh_ltd_sales_period(conn: Any, period: str) -> None:
         "SUM(shown_net_presentment) FROM ltd_sales_refresh GROUP BY 1,2,3,4,5,6,7,9"
     )
     conn.execute("DROP TABLE pg_temp.ltd_sales_refresh")
+    assert_sales_period_open(period)
 
 
 def collect_ltd_accounting_detail(conn: Any, *, period: str) -> list[dict[str, Any]] | None:

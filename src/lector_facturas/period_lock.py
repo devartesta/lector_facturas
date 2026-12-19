@@ -48,6 +48,16 @@ def assert_sales_period_open(period: str, *, now: datetime | None = None) -> Non
         raise ValueError(f"Sales period {period} is closed after day 1 at 23:59 Europe/Madrid")
 
 
+def lock_unfrozen_sales_tables(conn: Any, period: str) -> None:
+    """Keep a concurrent freeze from racing refreshes between deadline checks."""
+    conn.execute("LOCK TABLE finance.sales_period_freezes IN SHARE MODE")
+    if conn.execute(
+        "SELECT 1 FROM finance.sales_period_freezes WHERE company_code IN ('SL','LTD','INC') AND period_yyyymm=%s",
+        (period,),
+    ).fetchone():
+        raise ValueError(f"Shared sales period {period} is frozen")
+
+
 def _ensure_period_lock_store(conn: Any) -> None:
     """Create the freeze table only when it is genuinely absent.
 
@@ -216,6 +226,7 @@ def freeze_sales_period(
     company = company_code.upper()
     if company != "SL":
         raise ValueError("Sales period freezing is currently enabled for SL only")
+    assert_sales_period_open(period_yyyymm)
 
     # Import lazily to avoid a module cycle during report imports.
     from lector_facturas.gestoria_workbook import collect_gestoria_data
@@ -254,10 +265,8 @@ def freeze_sales_period(
             """,
             (company, period_yyyymm, frozen_by, source_hash, Jsonb(detail_rows), Jsonb(totals)),
         )
-        from lector_facturas.sales_period_repair import rebuild_frozen_ventas_pyg
-
-        rebuild_frozen_ventas_pyg(conn, period_yyyymm=period_yyyymm)
         _install_guards(conn, period_yyyymm)
+        assert_sales_period_open(period_yyyymm)
         conn.commit()
 
     return {

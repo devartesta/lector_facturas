@@ -11,7 +11,7 @@ except ImportError:  # pragma: no cover
     dict_row = None  # type: ignore[assignment]
 
 from lector_facturas.sales_normalization import normalize_sl_sales_detail_row
-from lector_facturas.period_lock import is_sales_period_closed
+from lector_facturas.period_lock import assert_sales_period_open, is_sales_period_closed
 
 
 def _period_table(schema: str, prefix: str, period_yyyymm: str) -> str:
@@ -39,113 +39,6 @@ def _ensure_sales_order_override_schema(conn: Any) -> None:
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
         """
-    )
-
-
-def rebuild_frozen_ventas_pyg(conn: Any, *, period_yyyymm: str) -> None:
-    """Mirror the immutable SL snapshot into ``finance.ventas_pyg``.
-
-    Frozen detail is already the final Shopify scope: marketplace-tagged
-    orders and non-Shopify Rever movements were resolved before closing.
-    Rebuilding from that JSON keeps direct SQL queries aligned with every
-    report without reopening the monthly source tables.
-    """
-    detail_table = _period_table("finance", "informe_vat_gestorias_detalle", period_yyyymm)
-    ventas_table = _period_table("shopify", "ventas", period_yyyymm)
-    conn.execute("DELETE FROM finance.ventas_pyg WHERE order_month_yyyymm = %s", (period_yyyymm,))
-    conn.execute(
-        f"""
-        INSERT INTO finance.ventas_pyg (
-            order_month_yyyymm, shipping_country_code, payment_currency,
-            is_rever_tag, is_hannun_tag, is_mirakl_tag,
-            tax, gross, net, shipping_country_code_raw,
-            source_payment_currency, is_choose_tag, is_toasty_tag
-        )
-        SELECT
-            d.order_month_yyyymm,
-            COALESCE(d.shipping_country_code, 'XX'),
-            d.payment_currency,
-            d.is_rever_tag,
-            d.is_hannun_tag,
-            d.is_mirakl_tag,
-            SUM(d.shown_tax_presentment),
-            SUM(d.shown_gross_presentment),
-            SUM(d.shown_net_presentment),
-            NULL,
-            COALESCE(NULLIF(j.raw_json ->> 'presentment_currency', ''), d.payment_currency),
-            v.is_choose_tag,
-            v.is_toasty_tag
-        FROM {detail_table} d
-        JOIN {ventas_table} v
-          ON v.order_name = d.order_name
-        LEFT JOIN shopify.json_orders j
-          ON j.raw_json ->> 'name' = d.order_name
-        WHERE COALESCE(d.shipping_country_code, 'XX') IN ('GB', 'US')
-          AND (
-                COALESCE(d.is_rever_tag, 0) = 0
-                OR COALESCE(d.payment_gateway_names, '[]'::jsonb)
-                   @> '["shopify_payments"]'::jsonb
-              )
-        GROUP BY d.order_month_yyyymm, COALESCE(d.shipping_country_code, 'XX'),
-                 d.payment_currency, d.is_rever_tag, d.is_hannun_tag, d.is_mirakl_tag,
-                 v.is_choose_tag, v.is_toasty_tag,
-                 COALESCE(NULLIF(j.raw_json ->> 'presentment_currency', ''), d.payment_currency)
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO finance.ventas_pyg (
-            order_month_yyyymm, shipping_country_code, payment_currency,
-            is_rever_tag, is_hannun_tag, is_mirakl_tag,
-            tax, gross, net, shipping_country_code_raw,
-            source_payment_currency, is_choose_tag, is_toasty_tag
-        )
-        SELECT
-            f.period_yyyymm,
-            COALESCE(NULLIF(d.shipping_country_code, ''), 'XX'),
-            COALESCE(NULLIF(d.payment_currency, ''), 'EUR'),
-            COALESCE(d.is_rever_tag, 0),
-            COALESCE(d.is_hannun_tag, 0),
-            COALESCE(d.is_mirakl_tag, 0),
-            SUM(COALESCE(d.shown_tax_presentment, 0)),
-            SUM(COALESCE(d.shown_gross_presentment, 0)),
-            SUM(COALESCE(d.shown_net_presentment, 0)),
-            NULL,
-            COALESCE(
-                NULLIF(d._source_payment_currency, ''),
-                NULLIF(d.payment_currency, ''),
-                'EUR'
-            ),
-            0,
-            0
-        FROM finance.sales_period_freezes f
-        CROSS JOIN LATERAL jsonb_to_recordset(f.detail_rows) AS d(
-            shipping_country_code text,
-            payment_currency text,
-            _source_payment_currency text,
-            is_rever_tag integer,
-            is_hannun_tag integer,
-            is_mirakl_tag integer,
-            shown_tax_presentment numeric,
-            shown_gross_presentment numeric,
-            shown_net_presentment numeric
-        )
-        WHERE f.company_code = 'SL'
-          AND f.period_yyyymm = %s
-        GROUP BY
-            f.period_yyyymm,
-            COALESCE(NULLIF(d.shipping_country_code, ''), 'XX'),
-            COALESCE(NULLIF(d.payment_currency, ''), 'EUR'),
-            COALESCE(d.is_rever_tag, 0),
-            COALESCE(d.is_hannun_tag, 0),
-            COALESCE(d.is_mirakl_tag, 0),
-            COALESCE(
-                NULLIF(d._source_payment_currency, ''),
-                NULLIF(d.payment_currency, ''),
-                'EUR'
-            )
-        """,
-        (period_yyyymm,),
     )
 
 
@@ -190,17 +83,19 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
             "SELECT pg_advisory_xact_lock(hashtext(%s))",
             (f"normalize-sl-sales:{period_yyyymm}",),
         )
-        _ensure_sales_order_override_schema(conn)
+        conn.execute("LOCK TABLE finance.sales_period_freezes IN SHARE MODE")
+        assert_sales_period_open(period_yyyymm)
         frozen = conn.execute(
             """
-            SELECT totals FROM finance.sales_period_freezes
-            WHERE company_code = 'SL' AND period_yyyymm = %s
+            SELECT company_code, totals FROM finance.sales_period_freezes
+            WHERE company_code IN ('SL','LTD','INC') AND period_yyyymm = %s
+            ORDER BY (company_code='SL') DESC LIMIT 1
             """,
             (period_yyyymm,),
         ).fetchone()
         if frozen:
-            rebuild_frozen_ventas_pyg(conn, period_yyyymm=period_yyyymm)
-            conn.commit()
+            if frozen["company_code"] != "SL":
+                raise ValueError(f"Shared sales tables already frozen for {period_yyyymm}")
             totals = frozen.get("totals") or {}
             return {
                 "period_yyyymm": period_yyyymm,
@@ -212,6 +107,7 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
                 "net": str(totals.get("net_eur") or 0),
             }
 
+        _ensure_sales_order_override_schema(conn)
         excluded_tests = _exclude_shopify_test_sales(conn, period_yyyymm=period_yyyymm)
         rows = conn.execute(
             f"""
@@ -476,6 +372,7 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
                     f"SL sales normalization mismatch in {period_yyyymm}: "
                     f"detail {field}={canonical_value}, ventas_pyg {field}={pyg_value}"
                 )
+        assert_sales_period_open(period_yyyymm)
         conn.commit()
 
     return {
