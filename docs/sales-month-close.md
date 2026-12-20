@@ -70,6 +70,34 @@ No se cambia el histórico de las sociedades, ni se imputa la diferencia a
 diciembre. Las diferencias quedan pendientes de conciliación. Se mantienen
 los controles de ventas, totales y tipos de cambio cerrados antes de publicar.
 
+### Revisión del PyG anual de gestión de 20/12/2026
+
+Se autoriza corregir los Excel anuales de SL y consolidado para cargar las
+ventas Shopify de ArtestaHub en adelante. Esta revisión sustituye el criterio
+de conservar las cuatro diferencias del consolidado anterior. No modifica
+los informes mensuales, los cobros, el IVA, las capturas ni el traslado
+aprobado. El acumulado y el trimestre solo suman meses naturales terminados
+en Madrid a fecha del informe. Se muestra también el mes en curso.
+
+Fuente de la migración: instantáneas de ArtestaHub del 20/12/2026, año natural,
+enero-noviembre, línea Shopify. El histórico revisado se conserva en las hojas
+de origen de los PyG anuales y el registro antes/después se archiva de forma
+privada con las dos copias originales. No se distribuyen importes con el código.
+Los informes rechazan la antigua versión sin revisar. Las líneas XX excluidas
+se conservan identificadas a cero. No se vuelve a aplicar la corrección.
+
+Durante el mes abierto, SL toma el detalle mensual de gestoría, normalizado
+a EUR, y el traslado de periodo aprobado. Se compara cada cierre disponible
+por país contra la captura, con el traslado aplicado una sola vez. Las ventas
+de LTD e INC provienen de las sociedades en moneda nativa. El consolidado
+rechaza discrepancias históricas y redondea la venta de cada sociedad a
+céntimos de EUR antes de sumar.
+
+La primera sustitución del par de PyG anuales requiere revisión expresa,
+conservando los originales. El control de publicación no admite cambios
+históricos automáticos. Una vez adoptadas las copias, la lectura repetida
+conserva los mismos importes y no vuelve a aplicar la diferencia.
+
 ## Tarjetas y disputas en la conciliación
 
 La emisión de una tarjeta sin otros productos se separa del cobro de ventas

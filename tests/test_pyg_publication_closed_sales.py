@@ -4,6 +4,23 @@ from openpyxl import Workbook
 from lector_facturas.pyg_sync import _assert_closed_pyg_sales_unchanged
 
 
+def test_group_shopify_matches_hub_period_and_entity_rounding():
+    from datetime import UTC, datetime
+    from lector_facturas.pyg_consolidated_workbook import (
+        ConsolidatedPygBundle, _build_main_sheet, _build_quarterly_sheet,
+    )
+    wb = Workbook()
+    bundle = ConsolidatedPygBundle(2026, datetime(2026, 12, 20, tzinfo=UTC))
+    _build_main_sheet(wb, bundle)
+    _build_quarterly_sheet(wb, bundle)
+    main = wb["P&G-CONSOLIDADO"]
+    assert main["P6"].value == "=SUM(D6:N6)"
+    assert all(main[c].value.startswith("=ROUND(") for c in ("E9", "E11"))
+    assert main["O6"].value == "=O7+O9+O11"
+    assert wb["P&G-TRIMESTRAL"]["E6"].value == "=SUM('P&G-CONSOLIDADO'!M6:N6)"
+    assert ":N" in wb["P&G-TRIMESTRAL"]["E" + str(main.max_row)].value
+
+
 def publication(amount=10, office=0, sheet="i-shopify-sl"):
     wb = Workbook()
     wb.active.title = sheet
@@ -47,26 +64,27 @@ def test_closed_group_fx_is_protected():
         _assert_closed_pyg_sales_unchanged(content(.85), content(.86))
 
 
-def test_legacy_group_sales_keep_prior_total_and_country_only():
+def test_legacy_group_sales_take_reviewed_entity_totals_and_reject_drift():
     from lector_facturas.pyg_consolidated_workbook import _preserve_group_sales
     wb = Workbook()
     wb.active.title = "i-ltd"
     wb.create_sheet("i-inc")
-    for tab, country in [("i-ltd", "gb"), ("i-inc", "us")]:
+    for tab, country, old in [("i-ltd", "gb", 100), ("i-inc", "us", 120)]:
         for period in ("202610", "209912"):
-            wb[tab].append([period, "product_sales", 100])
-            wb[tab].append([period, "shopify_" + country, 100])
+            wb[tab].append([period, "product_sales", old])
+            wb[tab].append([period, "shopify_" + country, old])
     buf = BytesIO()
     wb.save(buf)
-    def rows(country):
-        return [["202610", "product_sales", 105], ["202610", "shopify_" + country, 105],
+    def rows(country, net):
+        return [["202610", "product_sales", net], ["202610", "shopify_" + country, net],
                 ["202610", "logistics", 5], ["209912", "product_sales", 111],
                 ["209912", "shopify_" + country, 111]]
-    ltd, inc = rows("gb"), rows("us")
-    for _ in range(2):
-        _preserve_group_sales(buf.getvalue(), ltd, inc)
-        assert [r[2] for r in ltd] == [100, 100, 5, 111, 111]
-        assert [r[2] for r in inc] == [100, 100, 5, 111, 111]
+    ltd, inc = rows("gb", 100), rows("us", 120)
+    _preserve_group_sales(buf.getvalue(), ltd, inc)
+    assert [r[2] for r in ltd] == [100, 100, 5, 111, 111]
+    assert [r[2] for r in inc] == [120, 120, 5, 111, 111]
+    with pytest.raises(ValueError, match="202610"):
+        _preserve_group_sales(buf.getvalue(), rows("gb", 101), inc)
     wb["i-ltd"]["C1"] = 99
     buf = BytesIO()
     wb.save(buf)
@@ -110,6 +128,45 @@ def test_pyg_replacement_keeps_id_and_refuses_concurrent_changes():
         _publish_pyg_revision(client, "folder", "name", ("same", before), after)
     assert client.update_workbook.call_count == 1
     client.trash_file.assert_not_called()
+
+
+def test_annual_sl_keeps_reviewed_inputs_and_rejects_stale_annual_source():
+    from lector_facturas.pyg_sl_workbook import _published_sl_history
+
+    def content(amount, source):
+        wb = Workbook()
+        wb.active.title = "i-shopify-sl"
+        wb.active.append(["202610", "SL", "CZ", "CZ", amount, "EUR", "EUR", 1, amount, source])
+        buf = BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    with pytest.raises(ValueError, match="Obsolete"):
+        _published_sl_history(content(10, "finance.ventas_pyg"), {"202610"}, [])
+    reviewed = content(30, "ArtestaHub 2026-12-20: SL EUR")
+    rows, _ = _published_sl_history(reviewed, {"202610"}, [])
+    assert rows[0][4] == rows[0][8] == 30
+    with pytest.raises(ValueError, match="monthly close"):
+        _published_sl_history(reviewed, {"202610"}, [
+            dict(order_month_yyyymm="202610", shipping_country_code="CZ", amount_net=10)])
+
+
+def test_calendar_cutoff_uses_madrid_and_does_not_hide_previous_year():
+    from datetime import UTC, datetime
+    from lector_facturas.pyg_daily_sales import last_completed_column
+    at = datetime(2026, 12, 31, 23, tzinfo=UTC)
+    assert last_completed_column(2026, at) == "O"
+    assert last_completed_column(2027, at) == ""
+    assert last_completed_column(2026, at.replace(hour=22)) == "N"
+
+
+def test_missing_or_duplicate_fx_cannot_zero_out_sales():
+    from lector_facturas.pyg_consolidated_workbook import _write_fx_rates_sheet, month_keys
+    rates = [[p, c, 1] for p in month_keys(2026) for c in ("GBP", "USD")]
+    _write_fx_rates_sheet(Workbook(), rates, 2026)
+    for bad in [rates[:-1], rates[:-1] + [rates[0]], rates[:-1] + [["202612", "USD", 0]]]:
+        with pytest.raises(ValueError, match="rate"):
+            _write_fx_rates_sheet(Workbook(), bad, 2026)
 
 
 def test_pyg_carry_restores_published_month_once_even_after_target_freezes():

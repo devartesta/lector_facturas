@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from io import BytesIO
-import logging
 from pathlib import Path
 import json
 from typing import Any
@@ -25,6 +24,7 @@ from lector_facturas.period_lock import is_sales_period_closed
 from lector_facturas.pyg_daily_sales import (
     SHOPIFY_DAILY_AVERAGE_LABEL,
     excel_daily_sales_formula,
+    last_completed_column,
 )
 
 REPORTING_CURRENCY = "EUR"
@@ -94,32 +94,26 @@ def collect_pyg_consolidated_data(*, year: int, database_url: str | None, publis
 
 
 def _preserve_group_sales(published: bytes, ltd_rows: list, inc_rows: list) -> None:
-    """Keep the original group close for documented legacy differences only."""
+    """Require published closed totals to agree with the entity, never overwrite it."""
     wb = load_workbook(BytesIO(published), read_only=True, data_only=False)
     try:
-        for sheet, market, periods, rows in (
-            ("i-ltd", "shopify_gb", {"202609", "202610", "202611"}, ltd_rows),
-            ("i-inc", "shopify_us", {"202610"}, inc_rows),
+        for sheet, market, rows in (
+            ("i-ltd", "shopify_gb", ltd_rows),
+            ("i-inc", "shopify_us", inc_rows),
         ):
             previous = list(wb[sheet].values)
-            for period in periods:
+            periods = {r[0] for r in previous + rows if r[1] in ("product_sales", market)}
+            for period in sorted(periods):
                 if not is_sales_period_closed(period):
                     continue
                 old = [r for r in previous if r[0] == period and r[1] in ("product_sales", market)]
                 current = [r for r in rows if r[0] == period and r[1] in ("product_sales", market)]
-                if not old and not current:
-                    continue
                 for pair in (old, current):
                     if (len(pair) != 2 or {r[1] for r in pair} != {"product_sales", market}
                             or not isinstance(pair[0][2], (int, float)) or pair[0][2] != pair[1][2]):
                         raise ValueError(f"Inconsistent consolidated sales: {sheet} {period}")
                 if old[0][2] != current[0][2]:
-                    logging.getLogger(__name__).warning(
-                        "Closed %s %s: keeping published group sales %s; entity sales %s",
-                        sheet, period, old[0][2], current[0][2],
-                    )
-                    for row in current:
-                        row[2] = old[0][2]
+                    raise ValueError(f"Unexpected entity sale: {sheet} {period}")
     finally:
         wb.close()
 
@@ -135,7 +129,7 @@ def build_pyg_consolidated_workbook(bundle: ConsolidatedPygBundle, output_path: 
 
     # ── Aggregate data into flat (yyyymm, line_key, amount) rows ───────────
     sl_rows, ltd_rows, inc_rows, fx_rate_rows = _aggregate_all(bundle, fx)
-    if published is not None and bundle.year == 2026:
+    if published is not None:
         _preserve_group_sales(published, ltd_rows, inc_rows)
 
     # ── Write data sheets ──────────────────────────────────────────────────
@@ -150,7 +144,7 @@ def build_pyg_consolidated_workbook(bundle: ConsolidatedPygBundle, output_path: 
         rounding = Decimal(str(provenance.get("workbook_rounding_expense_eur", "0")))
         if rounding:
             adjustments.append([period, float(rounding), "Workbook-only FX rounding; not another booked expense"])
-    _write_fx_rates_sheet(wb, fx_rate_rows)
+    _write_fx_rates_sheet(wb, fx_rate_rows, bundle.year)
 
     # ── Build P&G with formulas ────────────────────────────────────────────
     _build_main_sheet(wb, bundle)
@@ -306,7 +300,11 @@ def _write_data_sheet(wb: Workbook, title: str, amount_col: str, rows: list[list
         ws.row_dimensions[row_idx].height = ROW_HEIGHT
 
 
-def _write_fx_rates_sheet(wb: Workbook, rows: list[list[Any]]) -> None:
+def _write_fx_rates_sheet(wb: Workbook, rows: list[list[Any]], year: int) -> None:
+    required = {(p, c) for p in month_keys(year) for c in ("GBP", "USD")}
+    if (len(rows) != len(required) or {(r[0], r[1]) for r in rows} != required
+            or any(not r[2] or r[2] <= 0 for r in rows)):
+        raise ValueError("Expected one positive GBP and USD rate per month")
     ws = wb.create_sheet("fx-rates")
     headers = ["yyyymm", "currency", "reference_rate"]
     ws.append(headers)
@@ -413,9 +411,10 @@ def _build_main_sheet(wb: Workbook, bundle: ConsolidatedPygBundle) -> None:
         ws[f"{col}3"] = excel_daily_sales_formula(column=col, shopify_row=row_map["shopify"])
 
     # Total column P
+    total_end = last_completed_column(bundle.year, bundle.generated_at)
     for key in row_map:
         rr = row_map[key]
-        ws[f"P{rr}"] = f"=SUM(D{rr}:O{rr})"
+        ws[f"P{rr}"] = f"=SUM(D{rr}:{total_end}{rr})" if total_end else "=0"
     # Override percentage rows in total column
     ws[f"P{row_map['gross_margin_pct']}"]        = f"=IFERROR(P{row_map['gross_margin']}/P{row_map['product_sales']},0)"
     ws[f"P{row_map['contributive_margin_pct']}"] = f"=IFERROR(P{row_map['contributive_margin']}/P{row_map['product_sales']},0)"
@@ -427,8 +426,8 @@ def _build_main_sheet(wb: Workbook, bundle: ConsolidatedPygBundle) -> None:
 
 def _write_col_formulas(ws, col: str, row_map: dict[str, int]) -> None:
     # FX rate lookups (reference_rate = foreign per 1 EUR)
-    GBP = f"AVERAGEIFS('fx-rates'!$C:$C,'fx-rates'!$A:$A,{col}$1,'fx-rates'!$B:$B,\"GBP\")"
-    USD = f"AVERAGEIFS('fx-rates'!$C:$C,'fx-rates'!$A:$A,{col}$1,'fx-rates'!$B:$B,\"USD\")"
+    GBP = f"SUMIFS('fx-rates'!$C:$C,'fx-rates'!$A:$A,{col}$1,'fx-rates'!$B:$B,\"GBP\")"
+    USD = f"SUMIFS('fx-rates'!$C:$C,'fx-rates'!$A:$A,{col}$1,'fx-rates'!$B:$B,\"USD\")"
 
     def sl(k: str) -> str:
         return f"SUMIFS('i-sl'!$C:$C,'i-sl'!$A:$A,{col}$1,'i-sl'!$B:$B,\"{k}\")"
@@ -444,8 +443,8 @@ def _write_col_formulas(ws, col: str, row_map: dict[str, int]) -> None:
     # ── Data rows (SUMIFS on data sheets with inline FX conversion) ─────────
     company_rows = {
         "shopify_sl": sl("shopify"),
-        "shopify_ltd": ltd("product_sales"),
-        "shopify_inc": inc("product_sales"),
+        "shopify_ltd": f'ROUND({ltd("product_sales")},2)',
+        "shopify_inc": f'ROUND({inc("product_sales")},2)',
     }
     for code, source_formula in company_rows.items():
         row = rm[code]
@@ -636,11 +635,16 @@ def _build_quarterly_sheet(wb: Workbook, bundle: ConsolidatedPygBundle) -> None:
     ws["A3"] = f"={src}!A3"
 
     # ── Data rows: SUM quarterly ranges from main sheet ──────────────────────
+    total_end = last_completed_column(bundle.year, bundle.generated_at)
     for key, _label, _indent, _rtype in _ROWS:
         src_row = row_map[key]
         is_pct = key in pct_keys
 
         for q_col, (_q_label, c_from, c_to) in zip(Q_COLS, QUARTERS):
+            if c_from > total_end:
+                ws[f"{q_col}{src_row}"] = "=0"
+                continue
+            c_to = min(c_to, total_end)
             if is_pct:
                 # Percentages: recompute from quarterly totals
                 if key == "gross_margin_pct":

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import calendar
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -10,6 +10,13 @@ DISPLAY_TIMEZONE = ZoneInfo("Europe/Madrid")
 SHOPIFY_DAILY_AVERAGE_LABEL = "Shopify daily average"
 SHOPIFY_COUNTRY_DAILY_AVERAGE_LABEL = "avg/day"
 MINIMUM_ELAPSED_DAYS = Decimal("0.0416666666666667")
+
+
+def last_completed_column(year: int, generated_at: datetime) -> str:
+    """Calendar totals in Hub exclude the displayed current month (D:O)."""
+    local = (generated_at if generated_at.tzinfo else generated_at.replace(tzinfo=UTC)).astimezone(DISPLAY_TIMEZONE)
+    count = max(0, min(12, (local.year - year) * 12 + local.month - 1))
+    return chr(ord("C") + count) if count else ""
 
 
 def daily_sales_divisor(yyyymm: str, *, now: datetime | None = None) -> Decimal:

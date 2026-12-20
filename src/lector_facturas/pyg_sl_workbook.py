@@ -25,6 +25,7 @@ from lector_facturas.pyg_daily_sales import (
     SHOPIFY_COUNTRY_DAILY_AVERAGE_LABEL,
     SHOPIFY_DAILY_AVERAGE_LABEL,
     excel_daily_sales_formula,
+    last_completed_column,
 )
 from lector_facturas.period_lock import frozen_periods, is_sales_period_closed
 from lector_facturas.sales_normalization import normalize_sl_sales_detail_row
@@ -192,7 +193,7 @@ def _apply_pyg_timing(rows: list[dict], timing: list[dict]) -> list[dict]:
 
 
 def _published_sl_history(content: bytes, closed: set[str], frozen: list[dict]):
-    """Keep the original reporting EUR, rate, source and refunds. Never reprice a close."""
+    """Keep approved annual inputs and verify every available monthly freeze."""
     from io import BytesIO
     from openpyxl import load_workbook
     wb = load_workbook(BytesIO(content), read_only=True, data_only=False)
@@ -213,6 +214,13 @@ def _published_sl_history(content: bytes, closed: set[str], frozen: list[dict]):
     missing = closed - {month for month, _ in totals}
     if missing:
         raise ValueError(f"Missing published SL sales: {sorted(missing)}")
+    # A restored pre-migration workbook must not silently reintroduce the
+    # obsolete annual totals. The reviewed data lives in Drive, not in code.
+    legacy = {str(r[0]) for r in rows if r[9] == "finance.ventas_pyg"}
+    reviewed = {str(r[0]) for r in rows if str(r[9]).startswith("ArtestaHub ")}
+    outdated = {p for p in legacy - reviewed if "202601" <= p <= "202610" and p != "202606"}
+    if outdated:
+        raise ValueError(f"Obsolete SL annual inputs: {sorted(outdated)}")
     expected = {(r["order_month_yyyymm"], r["shipping_country_code"]): Decimal(str(r["amount_net"]))
                 for r in frozen if r["order_month_yyyymm"] in closed}
     captured = {month for month, _ in expected}
@@ -1249,6 +1257,7 @@ def _main_sheet(wb: Workbook, bundle: PygSlDataBundle) -> dict[str, int]:
 
     _fill_month_formulas(
         ws,
+        total_end=last_completed_column(bundle.year, bundle.generated_at),
         pos=pos,
         shopify_rows=shopify_rows,
         shopify_daily_rows=shopify_daily_rows,
@@ -1531,6 +1540,7 @@ def _shared_services_sheet(wb: Workbook, bundle: PygSlDataBundle, pos: dict[str,
 def _fill_month_formulas(
     ws,
     *,
+    total_end: str,
     pos: dict[str, int],
     shopify_rows: list[int],
     shopify_daily_rows: list[int],
@@ -1634,7 +1644,7 @@ def _fill_month_formulas(
         ws[f"{col}{pos['profit']}"] = f"={col}{pos['turnover']}-{col}{pos['cogs']}-{col}{pos['opex']}-{col}{pos['diferencias_divisas']}"
         ws[f"{col}{pos['profit_pct']}"] = f'=IFERROR({col}{pos["profit"]}/{col}{pos["product_sales"]},0)'
     for row in range(4, pos["profit_pct"] + 1):
-        ws[f"P{row}"] = f"=SUM(D{row}:O{row})"
+        ws[f"P{row}"] = f"=SUM(D{row}:{total_end}{row})" if total_end else "=0"
     # Percentage rows: use ratio on totals, not sum of monthly percentages
     ws[f"P{pos['manufacturing_pct']}"]       = f'=IFERROR(P{pos["manufacturing_header"]}/P{pos["product_sales"]},0)'
     ws[f"P{pos['logistics_pct']}"]           = f'=IFERROR(P{pos["logistics_header"]}/P{pos["product_sales"]},0)'

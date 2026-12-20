@@ -154,6 +154,7 @@ def test_build_pyg_sl_workbook_creates_expected_sheets_and_formulas(tmp_path: Pa
     hannun_row = _find_row(ws, "HANNUN", column="C")
     assert ws[f"D{hannun_row}"].value == '=SUMIFS(\'i-marketplaces-sl\'!$I:$I,\'i-marketplaces-sl\'!$A:$A,D$1,\'i-marketplaces-sl\'!$C:$C,"HANNUN")'
     product_sales_row = _find_row(ws, "  Product sales", column="A")
+    assert ws["P6"].value == "=SUM(D6:E6)"  # March visible, not included in Hub YTD.
     manufacturing_row = _find_row(ws, "Manufacturing (% sales)", column="C")
     logistics_row = _find_row(ws, "Logistics (% sales)", column="C")
     royalties_eu_row = _find_row(ws, "eu", column="C")
