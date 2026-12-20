@@ -66,6 +66,8 @@ def test_rever_requires_payout_and_refresh_is_idempotent(monkeypatch):
                              f"is_rever_tag,is_hannun_tag,shown_gross_presentment,shown_tax_presentment,shown_net_presentment "
                              f"FROM {schema}.ventas_202610 WHERE order_name=%s", (name,))
             conn.execute(f"INSERT INTO {schema}.shopify_payout_transactions VALUES ('ORIGINAL','INC','USD','charge',199,'2026-10-21')")
+            conn.execute(f"INSERT INTO {schema}.paypal_transactions_raw VALUES "
+                         "('NO_PAYOUT','INC','T0006',-30),('REPLACEMENT','SL','T0006',199)")
 
             class IsolatedConnection:
                 def execute(self, query, params=None):
@@ -74,6 +76,18 @@ def test_rever_requires_payout_and_refresh_is_idempotent(monkeypatch):
                     return conn.execute(query, params)
 
             isolated = IsolatedConnection()
+            from lector_facturas.inc_sales_accounting import validate_open_sales_detail
+            validate_open_sales_detail(isolated, "202610", "INC")
+            conn.execute("SAVEPOINT duplicate_check")
+            conn.execute(f"INSERT INTO {schema}.informe_vat_gestorias_detalle_202610 "
+                         f"SELECT * FROM {schema}.informe_vat_gestorias_detalle_202610 WHERE order_name='NORMAL'")
+            with pytest.raises(RuntimeError, match="duplicate order IDs"):
+                validate_open_sales_detail(isolated, "202610", "INC")
+            conn.execute("ROLLBACK TO SAVEPOINT duplicate_check")
+            conn.execute("SAVEPOINT refund_check")
+            conn.execute(f"INSERT INTO {schema}.paypal_transactions_raw VALUES ('NO_PAYOUT','INC','T1107',-30)")
+            assert "NO_PAYOUT" in {r["order_name"] for r in isolated.execute(inc_sales_detail_sql("202610"))}
+            conn.execute("ROLLBACK TO SAVEPOINT refund_check")
             rows = isolated.execute(inc_sales_detail_sql("202610")).fetchall()
             assert {r["order_name"] for r in rows} == {"NORMAL", "ORIGINAL"}
             for _ in range(2):

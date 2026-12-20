@@ -53,12 +53,31 @@ def _convert_period_movement_to_shop_currency(
     positive sales and negative refund movements consistently.
     """
 
-    source_currency = str(row.get("payment_currency") or "EUR").upper()
+    order = row.get("order_name") or "?"
+    # Legacy in-memory EUR records may omit the field. SQL always selects it.
+    source_currency = str(row.get("payment_currency", "EUR") or "").strip().upper()
+    if not source_currency:
+        raise SalesCurrencyNormalizationError(f"SL order {order} has no movement currency")
     gross = _decimal(row.get("shown_gross_presentment"))
     tax = _decimal(row.get("shown_tax_presentment"))
     net = _decimal(row.get("shown_net_presentment"))
+    # The open-period repair persists EUR; subsequent readers still join the
+    # original Shopify JSON, whose presentment currency may be different.
     if source_currency == "EUR":
         return gross, tax, net, source_currency, None
+    presentment = str(raw.get("presentment_currency") or "").upper()
+    if presentment and presentment != source_currency:
+        raise SalesCurrencyNormalizationError(
+            f"SL order {order}: movement {source_currency} conflicts with Shopify {presentment}"
+        )
+    for key in ("total_price_set", "total_tax_set", "current_total_price_set", "current_total_tax_set"):
+        pair = raw.get(key) or {}
+        for side, expected in (("shop_money", "EUR"), ("presentment_money", source_currency)):
+            code = (pair.get(side) or {}).get("currency_code")
+            if code and code.upper() != expected:
+                raise SalesCurrencyNormalizationError(
+                    f"SL order {order}: {key}.{side} is {code}, expected {expected}"
+                )
     if gross == 0 and tax == 0 and net == 0:
         return gross, tax, net, source_currency, None
 
@@ -69,6 +88,9 @@ def _convert_period_movement_to_shop_currency(
             f"{shop_currency}; expected EUR"
         )
 
+    if gross < 0 and any(_money_set(raw, "total_price_set", side) <= 0
+                         for side in ("shop_money", "presentment_money")):
+        raise SalesCurrencyNormalizationError(f"SL order {order} has no original Shopify FX pair for refund")
     gross_ratio = _money_ratio(
         raw,
         primary_key="total_price_set",
@@ -334,6 +356,15 @@ def normalize_sl_sales_detail_row(row: Mapping[str, Any]) -> dict[str, Any]:
             gross = _round_money(_decimal(override_gross))
         tax = _round_money(_decimal(sales_order_override["tax_presentment"]))
         net = _round_money(_decimal(sales_order_override["net_presentment"]))
+
+    local_gross = _decimal(row.get("shown_gross_presentment"))
+    if (source_currency != "EUR" and local_gross < 0
+            and -local_gross == _money_set(raw, "total_price_set", "presentment_money")):
+        expected = -_round_money(_money_set(raw, "total_price_set", "shop_money"))
+        if gross != expected:
+            raise SalesCurrencyNormalizationError(
+                f"SL order {row.get('order_name') or '?'}: full refund {gross} EUR, expected {expected} EUR"
+            )
 
     normalized["shown_gross_presentment"] = gross
     normalized["shown_tax_presentment"] = tax

@@ -74,6 +74,15 @@ def audit_inc_exchange_operations(conn: Any, period: str) -> list[dict]:
     return result
 
 
+PAID_ORDERS_SQL = """
+    SELECT company_code, order_name FROM invoices.shopify_payout_transactions
+    WHERE type IN ('charge','refund','shop_cash_credit','shop_cash_debit') AND amount<>0
+    UNION ALL
+    SELECT company_code, shopify_order_name FROM invoices.paypal_transactions_raw
+    WHERE (tipo='T0006' AND bruto>0) OR (tipo='T1107' AND bruto<0)
+"""
+
+
 def payout_backed_sales_detail_sql(period: str, company: str) -> str:
     if len(period) != 6 or not period.isdigit():
         raise ValueError("Expected YYYYMM")
@@ -90,11 +99,7 @@ def payout_backed_sales_detail_sql(period: str, company: str) -> str:
     sales = f"shopify.ventas_{period}"
     return f"""
         WITH paid_orders AS MATERIALIZED (
-            SELECT order_name FROM invoices.shopify_payout_transactions
-            WHERE company_code='{company}' AND type IN ('charge','refund','shop_cash_credit','shop_cash_debit') AND amount<>0
-            UNION
-            SELECT shopify_order_name FROM invoices.paypal_transactions_raw
-            WHERE company_code='{company}' AND tipo IN ('T0006','T1107') AND bruto<>0
+            SELECT order_name FROM ({PAID_ORDERS_SQL}) paid WHERE company_code='{company}'
         ), source AS (
             SELECT d.* FROM {detail} d
             UNION ALL
@@ -121,10 +126,31 @@ def inc_sales_detail_sql(period: str) -> str:
     return payout_backed_sales_detail_sql(period, "INC")
 
 
+def validate_open_sales_detail(conn: Any, period: str, company: str) -> None:
+    """Validate the actual monthly source before restoring orders or publishing."""
+    query = payout_backed_sales_detail_sql(period, company)
+    check = conn.execute(f"""
+        SELECT count(*) - count(DISTINCT NULLIF(btrim(order_name), '')) AS bad_ids,
+               count(*) FILTER (WHERE order_month_yyyymm IS DISTINCT FROM %s
+                   OR NULLIF(btrim(payment_currency), '') IS NULL
+                   OR shown_gross_presentment IS NULL OR shown_net_presentment IS NULL
+                   OR shown_tax_presentment IS NULL
+                   OR abs(shown_gross_presentment-shown_net_presentment-shown_tax_presentment)>0.01
+               ) AS bad_movements
+        FROM ({query}) s
+    """, (period,)).fetchone()
+    if check["bad_ids"] or check["bad_movements"]:
+        raise RuntimeError(
+            f"{company} {period}: {check['bad_ids']} missing/duplicate order IDs, "
+            f"{check['bad_movements']} invalid sales movements"
+        )
+
+
 def restore_paid_rever_orders(conn: Any, period: str, company: str) -> None:
     """Restore paid originals omitted by tag-only imports, preserving other rows."""
     assert_sales_period_open(period)
     lock_unfrozen_sales_tables(conn, period)
+    validate_open_sales_detail(conn, period, company)
     query = payout_backed_sales_detail_sql(period, company)
     for table in [f"finance.informe_vat_gestorias_detalle_{period}", "finance.informe_vat_gestorias_detalle"]:
         conn.execute(

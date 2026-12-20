@@ -261,8 +261,17 @@ class PaymentFeesTests(unittest.TestCase):
         self.assertEqual(won.chargeback_amount, 0)
 
     def test_paypal_client_splits_long_ranges_and_caps_future_end_date(self) -> None:
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+
+        class MarchClock(datetime):
+            @classmethod
+            def now(cls, tz=timezone.utc):
+                return cls(2026, 3, 23, tzinfo=tz)
+
         client = PayPalClient(PayPalConfig(client_id="id", client_secret="secret"))
-        windows = client._iter_paypal_windows(date_from="2026-01-01", date_to="2026-12-31")
+        with patch("lector_facturas.payment_fees.datetime", MarchClock):
+            windows = client._iter_paypal_windows(date_from="2026-01-01", date_to="2026-12-31")
         self.assertEqual(windows[0][0].strftime("%Y-%m-%d"), "2026-01-01")
         self.assertEqual(windows[0][1].strftime("%Y-%m-%d"), "2026-01-31")
         self.assertEqual(windows[-1][1].strftime("%Y-%m-%d"), "2026-03-23")

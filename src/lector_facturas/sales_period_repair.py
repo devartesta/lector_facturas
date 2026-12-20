@@ -11,6 +11,7 @@ except ImportError:  # pragma: no cover
     dict_row = None  # type: ignore[assignment]
 
 from lector_facturas.sales_normalization import normalize_sl_sales_detail_row
+from lector_facturas.inc_sales_accounting import PAID_ORDERS_SQL
 from lector_facturas.period_lock import assert_sales_period_open, is_sales_period_closed
 
 
@@ -223,6 +224,20 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
                 values[:6] + (period_yyyymm, row["order_name"]),
             )
 
+        # A gateway label alone is not evidence that a replacement was paid.
+        # Cache only this month's paid REVER references for the three aggregates.
+        conn.execute(f"""
+            CREATE TEMP TABLE paid_rever_orders ON COMMIT DROP AS
+            SELECT DISTINCT d.order_name
+            FROM {detail_table} d
+            JOIN ({PAID_ORDERS_SQL}) p ON p.order_name=d.order_name
+             AND p.company_code = CASE d.shipping_country_code
+                 WHEN 'GB' THEN 'LTD' WHEN 'US' THEN 'INC' ELSE 'SL' END
+            WHERE d.is_rever_tag=1
+        """)
+        include_movement = """(COALESCE(d.is_rever_tag,0)=0
+            OR d.order_name IN (SELECT order_name FROM pg_temp.paid_rever_orders))"""
+
         # Rebuild only the SL/EUR slice of the monthly summary.
         conn.execute(
             f"""
@@ -254,9 +269,10 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
                 SUM(shown_tax_presentment),
                 SUM(shown_gross_presentment),
                 SUM(shown_net_presentment)
-            FROM {detail_table}
+            FROM {detail_table} d
             WHERE payment_currency = 'EUR'
               AND COALESCE(shipping_country_code, 'XX') NOT IN ('GB', 'US')
+              AND {include_movement}
             GROUP BY order_month_yyyymm, COALESCE(shipping_country_code, 'XX'),
                      shipping_state_code, is_hannun_tag, payment_gateway_names,
                      standard_rate, tax_rate, payment_currency
@@ -292,12 +308,7 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
               ON v.order_name = d.order_name
             LEFT JOIN shopify.json_orders j
               ON j.raw_json ->> 'name' = d.order_name
-            WHERE COALESCE(d.is_rever_tag, 0) = 0
-               OR COALESCE(d.payment_gateway_names, '[]'::jsonb)
-                  @> '["shopify_payments"]'::jsonb
-               OR EXISTS (SELECT 1 FROM invoices.paypal_transactions_raw p
-                          WHERE p.shopify_order_name=d.order_name AND p.company_code='SL'
-                            AND p.tipo IN ('T0006','T1107') AND p.bruto<>0)
+            WHERE {include_movement}
             GROUP BY d.order_month_yyyymm, COALESCE(d.shipping_country_code, 'XX'),
                      d.payment_currency, d.is_rever_tag, d.is_hannun_tag, d.is_mirakl_tag,
                      v.is_choose_tag, v.is_toasty_tag,
@@ -338,14 +349,7 @@ def normalize_sl_sales_period_in_database(*, database_url: str, period_yyyymm: s
               AND COALESCE(d.is_hannun_tag, 0) = 0
               AND COALESCE(v.is_choose_tag, 0) = 0
               AND COALESCE(v.is_toasty_tag, 0) = 0
-              AND (
-                    COALESCE(d.is_rever_tag, 0) = 0
-                    OR COALESCE(d.payment_gateway_names, '[]'::jsonb)
-                       @> '["shopify_payments"]'::jsonb
-                    OR EXISTS (SELECT 1 FROM invoices.paypal_transactions_raw p
-                               WHERE p.shopify_order_name=d.order_name AND p.company_code='SL'
-                                 AND p.tipo IN ('T0006','T1107') AND p.bruto<>0)
-                  )
+              AND {include_movement}
             """
         ).fetchone()
         pyg_totals = conn.execute(

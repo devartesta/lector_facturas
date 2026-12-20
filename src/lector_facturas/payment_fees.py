@@ -943,6 +943,16 @@ class PayPalClient:
             raise RuntimeError(f"PayPal request failed: {exc.code} {detail}") from exc
 
 
+def _order_transaction(nodes: list[dict[str, Any]], source_id: Any) -> dict[str, Any] | None:
+    """Shopify balance IDs can be numeric while order transactions use GraphQL IDs."""
+    prefix = "gid://shopify/OrderTransaction/"
+    key = _text(source_id).removeprefix(prefix)
+    if not key.isascii() or not key.isdigit():
+        return None
+    matches = [node for node in nodes if _text(node.get("id")).removeprefix(prefix) == key]
+    return matches[0] if len(matches) == 1 else None
+
+
 def build_shopify_payout_record(
     payload: dict[str, Any],
     *,
@@ -969,12 +979,11 @@ def build_shopify_payout_record(
         order_name = _text(order_payload.get("name"))
         transactions_payload = order_payload.get("transactions") or []
         tx_nodes = list(transactions_payload.get("nodes") or []) if isinstance(transactions_payload, dict) else list(transactions_payload)
-        matching_tx = next(
-            (node for node in tx_nodes if _text(node.get("id")) == _text(payload.get("sourceOrderTransactionId"))),
-            None,
-        )
+        matching_tx = _order_transaction(tx_nodes, payload.get("sourceOrderTransactionId"))
         if matching_tx:
-            transaction_date = _text(matching_tx.get("processedAt")) or transaction_date
+            # Recover presentment without restating previously dated balance records.
+            if not transaction_date or _text(matching_tx.get("id")) == _text(payload.get("sourceOrderTransactionId")):
+                transaction_date = _text(matching_tx.get("processedAt")) or transaction_date
             checkout = _text(matching_tx.get("id"))
             payment_method_name = _text(matching_tx.get("gateway"))
             presentment_money = ((matching_tx.get("amountSet") or {}).get("presentmentMoney") or {})
@@ -1363,16 +1372,15 @@ def normalize_shopify_balance_transaction(
             tx_nodes = list(transactions_payload.get("nodes") or [])
         else:
             tx_nodes = list(transactions_payload)
-        matching_node = next((node for node in tx_nodes if str(node.get("id")) == source_order_transaction_id), None)
+        # An unmatched charge keeps its balance date, never another charge's date.
+        matching_node = _order_transaction(tx_nodes, source_order_transaction_id)
         if matching_node:
-            transaction_date = str(matching_node.get("processedAt", ""))
+            transaction_date = _text(matching_node.get("processedAt")) or transaction_date
             tx_status = str(matching_node.get("status", "")).upper()
             tx_kind = str(matching_node.get("kind", "")).upper()
             is_cancelled = is_cancelled or tx_status in {"VOIDED", "FAILURE"}
             if tx_kind and tx_kind not in {"SALE", "CAPTURE"}:
                 return None
-        elif tx_nodes:
-            transaction_date = str(tx_nodes[0].get("processedAt", ""))
     if not transaction_date:
         return None
     currency_code = str(((payload.get("amount") or {}).get("currencyCode")) or "").upper()
