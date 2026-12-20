@@ -163,6 +163,30 @@ class PaymentFeeDetailSyncResult:
     replaced_file_ids: tuple[str, ...]
 
 
+def _published_pyg(client, folder, name):
+    files = client.list_files(parent_id=folder, name=name)
+    if len(files) > 1:
+        raise ValueError(f"Ambiguous published PyG: {name}")
+    if not files:
+        return None, None
+    file_id = str(files[0]["id"])
+    return file_id, client.download_file_bytes(file_id=file_id)
+
+
+def _publish_pyg_revision(client, folder, name, publication, content):
+    file_id, previous = publication
+    if previous is not None:
+        _assert_closed_pyg_sales_unchanged(previous, content)
+        if is_file_read_only(client.get_file(file_id)):
+            raise ValueError(f"Drive publication locked: {name}")
+    if _published_pyg(client, folder, name) != publication:
+        raise ValueError(f"Concurrent PyG change: {name}")
+    if file_id:
+        return client.update_workbook(file_id=file_id, content=content)
+    return client.upload_file(name=name, parent_id=folder, content=content,
+                              mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
 def sync_pyg_sl_to_drive(
     *,
     settings: AppSettings,
@@ -183,25 +207,16 @@ def sync_pyg_sl_to_drive(
 
     root = output_root or Path(__file__).resolve().parents[2]
     output_path = default_output_path(root, year)
-    bundle = collect_pyg_sl_data(year=year, database_url=database_url)
-    build_pyg_sl_workbook(bundle, output_path)
-
     client = GoogleDriveClient(settings.to_drive_config())
     target_folder_id = drive_folder_id or settings.drive_root_folder_id
     target_name = file_name or f"pyg_sl_{year}.xlsx"
-    existing = client.list_files(parent_id=target_folder_id, name=target_name)
-    for item in existing:
-        _assert_closed_pyg_sales_unchanged(
-            client.download_file_bytes(file_id=str(item["id"])), output_path.read_bytes(),
-        )
-    for item in existing:
-        client.trash_file(file_id=str(item["id"]))
-    created = client.upload_file(
-        name=target_name,
-        parent_id=target_folder_id,
-        content=output_path.read_bytes(),
-        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
+    publication = _published_pyg(client, target_folder_id, target_name)
+    previous_sl = publication[1]
+    if previous_sl is None and is_sales_period_closed(f"{year}01"):
+        raise ValueError("Missing published SL PyG; refusing to reconstruct closed sales")
+    bundle = collect_pyg_sl_data(year=year, database_url=database_url, published=previous_sl)
+    build_pyg_sl_workbook(bundle, output_path)
+    created = _publish_pyg_revision(client, target_folder_id, target_name, publication, output_path.read_bytes())
     return PygSlSyncResult(
         year=year,
         drive_folder_id=target_folder_id,
@@ -209,7 +224,7 @@ def sync_pyg_sl_to_drive(
         drive_file_name=str(created["name"]),
         drive_file_url=str(created.get("webViewLink", "")),
         local_output_path=str(output_path),
-        replaced_file_ids=tuple(str(item["id"]) for item in existing),
+        replaced_file_ids=(publication[0],) if publication[0] else (),
     )
 
 
@@ -346,25 +361,16 @@ def sync_pyg_consolidated_to_drive(
 
     root = output_root or Path(__file__).resolve().parents[2]
     output_path = default_output_path_consolidated(root, year)
-    bundle = collect_pyg_consolidated_data(year=year, database_url=database_url)
-    build_pyg_consolidated_workbook(bundle, output_path)
-
     client = GoogleDriveClient(settings.to_drive_config())
     target_folder_id = drive_folder_id or settings.drive_root_folder_id
     target_name = file_name or f"pyg_consolidado_{year}.xlsx"
-    existing = client.list_files(parent_id=target_folder_id, name=target_name)
-    for item in existing:
-        _assert_closed_pyg_sales_unchanged(
-            client.download_file_bytes(file_id=str(item["id"])), output_path.read_bytes(),
-        )
-    for item in existing:
-        client.trash_file(file_id=str(item["id"]))
-    created = client.upload_file(
-        name=target_name,
-        parent_id=target_folder_id,
-        content=output_path.read_bytes(),
-        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
+    publication = _published_pyg(client, target_folder_id, target_name)
+    previous_sl = _published_pyg(client, target_folder_id, f"pyg_sl_{year}.xlsx")[1]
+    if previous_sl is None and is_sales_period_closed(f"{year}01"):
+        raise ValueError("Missing published SL PyG; refusing to reconstruct closed sales")
+    bundle = collect_pyg_consolidated_data(year=year, database_url=database_url, published_sl=previous_sl)
+    build_pyg_consolidated_workbook(bundle, output_path)
+    created = _publish_pyg_revision(client, target_folder_id, target_name, publication, output_path.read_bytes())
     return PygConsolidatedSyncResult(
         year=year,
         drive_folder_id=target_folder_id,
@@ -372,7 +378,7 @@ def sync_pyg_consolidated_to_drive(
         drive_file_name=str(created["name"]),
         drive_file_url=str(created.get("webViewLink", "")),
         local_output_path=str(output_path),
-        replaced_file_ids=tuple(str(item["id"]) for item in existing),
+        replaced_file_ids=(publication[0],) if publication[0] else (),
     )
 
 

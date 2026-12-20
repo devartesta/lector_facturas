@@ -20,3 +20,41 @@ def test_expense_publication_preserves_closed_sales(sheet):
     _assert_closed_pyg_sales_unchanged(publication(sheet=sheet), publication(office=173.62, sheet=sheet))
     with pytest.raises(RuntimeError, match="publication refused: 200001"):
         _assert_closed_pyg_sales_unchanged(publication(sheet=sheet), publication(amount=10.01, sheet=sheet))
+
+
+def test_published_sl_history_keeps_original_currency_and_checks_freeze():
+    from lector_facturas.pyg_sl_workbook import _published_sl_history
+    wb = Workbook()
+    wb.active.title = "i-shopify-sl"
+    wb.active.append(["200001", "SL", "XX", "XX", 105.06, "PLN", "EUR", .22888533, 24.05, "old"])
+    wb.active.append(["200002", "SL", "ES", "ES", 50, "EUR", "EUR", 1, 50, "old"])
+    wb.create_sheet("i-shopify-refunds-sl").append(["200001", "SL", "refund"])
+    buf = BytesIO()
+    wb.save(buf)
+    freeze = [dict(order_month_yyyymm="200002",shipping_country_code="ES",amount_net=50)]
+    rows, refunds = _published_sl_history(buf.getvalue(), {"200001","200002"}, freeze)
+    assert rows[0][5] == "PLN" and rows[0][8] == 24.05
+    assert refunds == (("200001", "SL", "refund"),)
+    freeze[0]["amount_net"] = 50.01
+    with pytest.raises(ValueError, match="200002"):
+        _published_sl_history(buf.getvalue(), {"200001","200002"}, freeze)
+    with pytest.raises(ValueError, match="200003"):
+        _published_sl_history(buf.getvalue(), {"200003"}, [])
+
+
+def test_pyg_replacement_keeps_id_and_refuses_concurrent_changes():
+    from unittest.mock import Mock
+    from lector_facturas.pyg_sync import _publish_pyg_revision
+    client = Mock()
+    before = publication()
+    client.list_files.return_value = [{"id": "same"}]
+    client.get_file.return_value = {}
+    client.download_file_bytes.return_value = before
+    after = publication(office=50)
+    _publish_pyg_revision(client, "folder", "name", ("same", before), after)
+    client.update_workbook.assert_called_once_with(file_id="same", content=after)
+    client.download_file_bytes.return_value = publication(office=100)
+    with pytest.raises(ValueError, match="Concurrent"):
+        _publish_pyg_revision(client, "folder", "name", ("same", before), after)
+    assert client.update_workbook.call_count == 1
+    client.trash_file.assert_not_called()

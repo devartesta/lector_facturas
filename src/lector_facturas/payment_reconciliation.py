@@ -20,13 +20,13 @@ Chargeback lifecycle
 --------------------
 Shopify:
   dispute_withdrawal → money deducted from payout (dispute opened)
-  dispute_reversal   → money returned (dispute WON)
+  dispute_reversal   → money returned (can be partial)
   No reversal        → dispute still open or lost
 
 PayPal:
   T1110 → dispute hold/claim debit (stored as a negative movement)
-  T1111 → dispute hold (money retained, stored as positive bruto, we negate it)
-  T1112 → dispute resolved in our favour (money returned) — rare, tracked when present
+  T1111 → release of a hold, not a second debit or a confirmed win
+  T1106 → payment reversal; T1112 cancels a transfer, not a dispute
 """
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
     from lector_facturas.payment_fees import ShopifyPaymentsConfig
@@ -66,6 +67,47 @@ CB_LOST = "Likely lost"     # no reversal after CB_LOST_DAYS — assumed lost
 
 # Disputes older than this many days without reversal are flagged as CB_LOST
 CB_LOST_DAYS = 75
+
+
+def _dispute_status(withdrawal, recovery, days):
+    if not withdrawal or withdrawal > 0 or recovery < 0 or recovery > -withdrawal:
+        return "Review"
+    if recovery:
+        return CB_WON if withdrawal + recovery == 0 else "Partial recovery"
+    return CB_LOST if days is not None and days >= CB_LOST_DAYS else CB_OPEN
+
+
+def _card_net(nodes: list[dict], period: str, currency: str) -> Decimal | None:
+    """Signed successful gift-card principal, not the order or the payout total."""
+    seen = set()
+    total = Decimal(0)
+    for tx in nodes:
+        if tx.get("gateway") != "gift_card" or tx.get("status") != "SUCCESS":
+            continue
+        if tx.get("kind") not in {"SALE", "CAPTURE", "REFUND"}:
+            continue
+        if not tx.get("processedAt") or not tx.get("id") or tx["id"] in seen:
+            return None
+        day = datetime.fromisoformat(tx["processedAt"].replace("Z", "+00:00"))
+        if not day.tzinfo or day.astimezone(ZoneInfo("Europe/Madrid")).strftime("%Y%m") != period:
+            continue
+        seen.add(tx["id"])
+        pair = tx.get("amountSet") or {}
+        money = next((pair[key] for key in ("shopMoney", "presentmentMoney")
+                      if (pair.get(key) or {}).get("currencyCode") == currency), None)
+        if not money or money.get("amount") is None:
+            return None
+        amount = abs(Decimal(str(money["amount"])))
+        total += -amount if tx["kind"] == "REFUND" else amount
+    return total if seen else None
+
+
+def _split_card(row: dict, paid: Decimal | None) -> Decimal:
+    gross = row["importe_contab"]
+    if paid is None or gross * paid < 0 or abs(paid) > abs(gross):
+        return Decimal(0)
+    row["importe_contab"] -= paid
+    return paid
 
 
 def _period_detail_table(period_yyyymm: str) -> str:
@@ -242,6 +284,8 @@ class ReconciliationReport:
     gift_card_accounting_total: Decimal = field(default_factory=lambda: Decimal("0"))
     gift_card_payment_total:    Decimal = field(default_factory=lambda: Decimal("0"))
     exchange_operations: list[dict] = field(default_factory=list)
+    card_movements: list[dict] = field(default_factory=list)
+    dispute_movements: list[dict] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -537,44 +581,25 @@ def build_reconciliation(
         # Uses shopify_payout_transactions filtered by transaction_date in Madrid
         # timezone — this aligns with order_month_yyyymm in accounting.
         #
-        # Chargeback detection:
-        #   dispute_withdrawal → money deducted (dispute opened this period)
-        #   dispute_reversal   → money returned (dispute WON this period)
-        #   Both types mark the row as a chargeback; the status tells which phase.
-        #   Note: withdrawal and reversal often fall in *different* months, so a row
-        #   may show only the reversal (status = Ganado) or only the withdrawal
-        #   (status = En disputa).
+        # Disputes and fees reconcile separately from sales and refunds.
         shopify_pay_rows = conn.execute(
             """
             SELECT
                 order_name,
                 MAX(order_id)                          AS order_id,
                 SUM(amount)                            AS importe_pago,
-                bool_or(type IN (
-                    'dispute_withdrawal', 'dispute_reversal'
-                ))                                     AS tiene_chargeback,
-                CASE
-                    WHEN bool_or(type = 'dispute_reversal')   THEN 'Won'
-                    WHEN bool_or(type = 'dispute_withdrawal')  THEN 'In dispute'
-                    ELSE NULL
-                END                                    AS chargeback_status
+                false AS tiene_chargeback, NULL::text AS chargeback_status
             FROM invoices.shopify_payout_transactions
             WHERE company_code  = %s
               AND to_char(transaction_date AT TIME ZONE 'Europe/Madrid', 'YYYYMM') = %s
-              AND type IN ('charge', 'refund', 'shop_cash_credit', 'shop_cash_debit', 'dispute_withdrawal', 'dispute_reversal')
+              AND type IN ('charge', 'refund', 'shop_cash_credit', 'shop_cash_debit')
               AND order_name IS NOT NULL AND order_name <> ''
             GROUP BY order_name
             """,
             (company_code, period_yyyymm),
         ).fetchall()
 
-        # -- Payment: PayPal.
-        # Sums ALL order-linked movements: T0006 (sale), T1107 (refund),
-        # T1111 (dispute hold — negated because bruto is stored positive but
-        # represents a deduction), T1112 (dispute reversal — returned to us).
-        #
-        # T1111 often lacks shopify_order_name; linked via reference_transaction_id
-        # to the parent T0006 transaction.
+        # PayPal sales and refunds only. Never count an outgoing purchase as a sale.
         paypal_pay_rows = conn.execute(
             """
             SELECT
@@ -582,8 +607,6 @@ def build_reconciliation(
                                         AS order_name,
                 NULL::text              AS order_id,
                 SUM(
-                    CASE
-                        WHEN t.tipo = 'T1111' THEN -(
                             CASE
                                 WHEN COALESCE(NULLIF(t.divisa, ''), '') = %s THEN t.bruto
                                 WHEN COALESCE(
@@ -621,54 +644,8 @@ def build_reconciliation(
                                 )
                                 ELSE t.bruto
                             END
-                        )
-                        ELSE
-                            CASE
-                                WHEN COALESCE(NULLIF(t.divisa, ''), '') = %s THEN t.bruto
-                                WHEN COALESCE(
-                                         (j.raw_json -> 'subtotal_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                         0
-                                     )
-                                   + COALESCE(
-                                         (j.raw_json -> 'total_shipping_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                         0
-                                     ) <> 0
-                                THEN ROUND(
-                                    t.bruto
-                                    * (
-                                        COALESCE(
-                                            (j.raw_json -> 'subtotal_price_set' -> 'shop_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                        + COALESCE(
-                                            (j.raw_json -> 'total_shipping_price_set' -> 'shop_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                    )
-                                    / NULLIF(
-                                        COALESCE(
-                                            (j.raw_json -> 'subtotal_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                        + COALESCE(
-                                            (j.raw_json -> 'total_shipping_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                            0
-                                        ),
-                                        0
-                                    ),
-                                    2
-                                )
-                                ELSE t.bruto
-                            END
-                    END
-                )                       AS importe_pago,
-                bool_or(t.tipo IN ('T1106', 'T1110', 'T1111')) AS tiene_chargeback,
-                CASE
-                    WHEN bool_or(t.tipo = 'T1112') THEN 'Won'
-                    WHEN bool_or(t.tipo = 'T1106') THEN 'Likely lost'
-                    WHEN bool_or(t.tipo IN ('T1110', 'T1111')) THEN 'In dispute'
-                    ELSE NULL
-                END                     AS chargeback_status
+                ) AS importe_pago,
+                false AS tiene_chargeback, NULL::text AS chargeback_status
             FROM invoices.paypal_transactions_raw t
             LEFT JOIN invoices.paypal_transactions_raw parent
                 ON parent.transaction_id    = t.reference_transaction_id
@@ -677,7 +654,7 @@ def build_reconciliation(
             LEFT JOIN shopify.json_orders j
                 ON j.raw_json ->> 'name' = COALESCE(NULLIF(t.shopify_order_name, ''), parent.shopify_order_name)
             WHERE t.company_code = %s
-              AND t.tipo IN ('T0006','T1107','T1106','T1110','T1111','T1112')
+              AND ((t.tipo='T0006' AND t.bruto>0) OR (t.tipo='T1107' AND t.bruto<0))
               AND to_char(
                     t.transaction_date AT TIME ZONE 'Europe/Madrid',
                     'YYYYMM'
@@ -688,7 +665,7 @@ def build_reconciliation(
               )
             GROUP BY COALESCE(NULLIF(t.shopify_order_name, ''), parent.shopify_order_name)
             """,
-            (currency, currency, company_code, period_yyyymm),
+            (currency, company_code, period_yyyymm),
         ).fetchall()
 
         # -- pedido_id for Shopify links (accounting-only orders have no GID) --
@@ -787,221 +764,57 @@ def build_reconciliation(
             (period_yyyymm, currency, currency, period_yyyymm, currency),
         ).fetchall()
 
-        # -- Chargeback inventory: last 12 months, both channels --
-        shopify_cb_rows = conn.execute(
-            """
-            SELECT
-                order_name,
-                MAX(order_id)  AS order_id,
-                to_char(
-                    MIN(CASE WHEN type = 'dispute_withdrawal'
-                             THEN transaction_date AT TIME ZONE 'Europe/Madrid' END),
-                    'DD/MM/YYYY'
-                )              AS withdrawal_date,
-                SUM(CASE WHEN type = 'dispute_withdrawal' THEN amount ELSE 0 END)
-                               AS withdrawal_amount,
-                to_char(
-                    MIN(CASE WHEN type = 'dispute_reversal'
-                             THEN transaction_date AT TIME ZONE 'Europe/Madrid' END),
-                    'DD/MM/YYYY'
-                )              AS reversal_date,
-                SUM(CASE WHEN type = 'dispute_reversal' THEN amount ELSE 0 END)
-                               AS reversal_amount,
-                CASE
-                    WHEN bool_or(type = 'dispute_reversal') THEN
-                        EXTRACT(DAY FROM (
-                            MIN(CASE WHEN type = 'dispute_reversal' THEN transaction_date END)
-                            - MIN(CASE WHEN type = 'dispute_withdrawal' THEN transaction_date END)
-                        ))::int
-                    ELSE
-                        (current_date
-                         - MIN(CASE WHEN type = 'dispute_withdrawal'
-                                    THEN transaction_date END)::date)
-                END            AS days_open
-            FROM invoices.shopify_payout_transactions
-            WHERE company_code = %s
-              AND type IN ('dispute_withdrawal', 'dispute_reversal')
-              AND transaction_date >= now() - interval '12 months'
-              AND order_name IS NOT NULL AND order_name <> ''
-            GROUP BY order_name
-            ORDER BY
-                MIN(CASE WHEN type = 'dispute_withdrawal' THEN transaction_date END) DESC
-            """,
-            (company_code,),
-        ).fetchall()
+        issued = conn.execute("""
+            SELECT raw_json->>'name' AS name,
+                   to_char((raw_json->>'created_at')::timestamptz AT TIME ZONE 'Europe/Madrid','YYYYMM') AS period,
+                   (raw_json#>>'{total_price_set,shop_money,amount}')::numeric AS gross
+            FROM shopify.json_orders
+            WHERE raw_json->>'name'=ANY(%s) AND raw_json->>'financial_status'='paid'
+              AND coalesce(raw_json->>'test','false')='false'
+              AND raw_json->>'cancelled_at' IS NULL
+              AND raw_json#>>'{total_price_set,shop_money,currency_code}'=%s
+              AND jsonb_array_length(raw_json->'line_items') > 0
+              AND NOT EXISTS (SELECT FROM jsonb_array_elements(raw_json->'line_items') item
+                              WHERE item->>'gift_card' IS DISTINCT FROM 'true')
+        """, ([r["order_name"] for r in gift_card_rows], currency)).fetchall()
+        names = {r["order_name"] for r in acct_rows if r["gift_card"]}
+        names.update(r["order_name"] for r in gift_card_only_rows)
+        cards = {}
+        if names and shopify_config is not None:
+            from lector_facturas.payment_fees import ShopifyPaymentsClient
+            gids = conn.execute("""
+                SELECT 'gid://shopify/Order/' || order_id AS gid
+                FROM shopify.json_orders WHERE raw_json->>'name'=ANY(%s)
+            """, (list(names),)).fetchall()
+            orders = ShopifyPaymentsClient(shopify_config)._fetch_order_details([r["gid"] for r in gids])
+            cards = {o["name"]: _card_net(o["transactions"], period_yyyymm, currency)
+                     for o in orders.values() if o["name"] in names}
 
-        paypal_cb_rows = conn.execute(
-            """
-            SELECT
-                COALESCE(NULLIF(t.shopify_order_name, ''), parent.shopify_order_name)
-                               AS order_name,
-                to_char(
-                    MIN(CASE WHEN t.tipo IN ('T1110', 'T1111')
-                             THEN t.transaction_date AT TIME ZONE 'Europe/Madrid' END),
-                    'DD/MM/YYYY'
-                )              AS withdrawal_date,
-                SUM(CASE
-                        WHEN t.tipo = 'T1110' THEN
-                            CASE
-                                WHEN COALESCE(NULLIF(t.divisa, ''), '') = %s THEN t.bruto
-                                WHEN COALESCE(
-                                         (j.raw_json -> 'subtotal_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                         0
-                                     )
-                                   + COALESCE(
-                                         (j.raw_json -> 'total_shipping_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                         0
-                                     ) <> 0
-                                THEN ROUND(
-                                    t.bruto
-                                    * (
-                                        COALESCE(
-                                            (j.raw_json -> 'subtotal_price_set' -> 'shop_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                        + COALESCE(
-                                            (j.raw_json -> 'total_shipping_price_set' -> 'shop_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                    )
-                                    / NULLIF(
-                                        COALESCE(
-                                            (j.raw_json -> 'subtotal_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                        + COALESCE(
-                                            (j.raw_json -> 'total_shipping_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                            0
-                                        ),
-                                        0
-                                    ),
-                                    2
-                                )
-                                ELSE t.bruto
-                            END
-                        WHEN t.tipo = 'T1111' THEN -(
-                            CASE
-                                WHEN COALESCE(NULLIF(t.divisa, ''), '') = %s THEN t.bruto
-                                WHEN COALESCE(
-                                         (j.raw_json -> 'subtotal_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                         0
-                                     )
-                                   + COALESCE(
-                                         (j.raw_json -> 'total_shipping_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                         0
-                                     ) <> 0
-                                THEN ROUND(
-                                    t.bruto
-                                    * (
-                                        COALESCE(
-                                            (j.raw_json -> 'subtotal_price_set' -> 'shop_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                        + COALESCE(
-                                            (j.raw_json -> 'total_shipping_price_set' -> 'shop_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                    )
-                                    / NULLIF(
-                                        COALESCE(
-                                            (j.raw_json -> 'subtotal_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                        + COALESCE(
-                                            (j.raw_json -> 'total_shipping_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                            0
-                                        ),
-                                        0
-                                    ),
-                                    2
-                                )
-                                ELSE t.bruto
-                            END
-                        )
-                        ELSE 0 END)
-                               AS withdrawal_amount,
-                to_char(
-                    MIN(CASE WHEN t.tipo = 'T1112'
-                             THEN t.transaction_date AT TIME ZONE 'Europe/Madrid' END),
-                    'DD/MM/YYYY'
-                )              AS reversal_date,
-                SUM(CASE
-                        WHEN t.tipo = 'T1112' THEN
-                            CASE
-                                WHEN COALESCE(NULLIF(t.divisa, ''), '') = %s THEN t.bruto
-                                WHEN COALESCE(
-                                         (j.raw_json -> 'subtotal_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                         0
-                                     )
-                                   + COALESCE(
-                                         (j.raw_json -> 'total_shipping_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                         0
-                                     ) <> 0
-                                THEN ROUND(
-                                    t.bruto
-                                    * (
-                                        COALESCE(
-                                            (j.raw_json -> 'subtotal_price_set' -> 'shop_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                        + COALESCE(
-                                            (j.raw_json -> 'total_shipping_price_set' -> 'shop_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                    )
-                                    / NULLIF(
-                                        COALESCE(
-                                            (j.raw_json -> 'subtotal_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                            0
-                                        )
-                                        + COALESCE(
-                                            (j.raw_json -> 'total_shipping_price_set' -> 'presentment_money' ->> 'amount')::numeric,
-                                            0
-                                        ),
-                                        0
-                                    ),
-                                    2
-                                )
-                                ELSE t.bruto
-                            END
-                        ELSE 0 END)
-                               AS reversal_amount,
-                CASE
-                    WHEN bool_or(t.tipo = 'T1112') THEN
-                        EXTRACT(DAY FROM (
-                            MIN(CASE WHEN t.tipo = 'T1112' THEN t.transaction_date END)
-                            - MIN(CASE WHEN t.tipo IN ('T1110', 'T1111') THEN t.transaction_date END)
-                        ))::int
-                    ELSE
-                        (current_date
-                         - MIN(CASE WHEN t.tipo IN ('T1110', 'T1111')
-                                    THEN t.transaction_date END)::date)
-                END            AS days_open
-            FROM invoices.paypal_transactions_raw t
-            LEFT JOIN invoices.paypal_transactions_raw parent
-                ON parent.transaction_id    = t.reference_transaction_id
-               AND parent.shopify_order_name IS NOT NULL
-               AND parent.shopify_order_name <> ''
-            LEFT JOIN shopify.json_orders j
-                ON j.raw_json ->> 'name' = COALESCE(NULLIF(t.shopify_order_name, ''), parent.shopify_order_name)
-            WHERE t.company_code = %s
-              AND t.tipo IN ('T1110', 'T1111', 'T1112')
-              AND t.transaction_date >= now() - interval '12 months'
-              AND (
-                   (t.shopify_order_name IS NOT NULL AND t.shopify_order_name <> '')
-                OR (parent.shopify_order_name IS NOT NULL AND parent.shopify_order_name <> '')
-              )
-            GROUP BY COALESCE(NULLIF(t.shopify_order_name, ''), parent.shopify_order_name)
-            ORDER BY MIN(t.transaction_date) DESC
-            """,
-            (currency, currency, currency, company_code),
-        ).fetchall()
-
+        # Reconcile principal and fees independently. T1111 cancels a hold;
+        # it is not evidence that the underlying dispute was won.
+        disputes = conn.execute("""
+            WITH movements AS (
+                SELECT 'Shopify' AS channel, order_name, order_id::text, currency,
+                       transaction_date, type AS event, amount, fee, NULL::text AS state
+                FROM invoices.shopify_payout_transactions
+                WHERE company_code=%s AND type IN ('dispute_withdrawal','dispute_reversal','chargeback_fee')
+                UNION ALL
+                SELECT 'PayPal', coalesce(nullif(t.shopify_order_name,''),parent.shopify_order_name),
+                       NULL, t.divisa, t.transaction_date, t.tipo, t.bruto, -t.tarifa,
+                       t.raw_payload#>>'{transaction_info,transaction_status}'
+                FROM invoices.paypal_transactions_raw t
+                LEFT JOIN invoices.paypal_transactions_raw parent
+                  ON parent.transaction_id=t.reference_transaction_id AND parent.company_code=t.company_code
+                WHERE t.company_code=%s AND t.tipo IN ('T1106','T1110','T1111','T0114')
+            )
+            SELECT *, (transaction_date AT TIME ZONE 'Europe/Madrid')::date AS day
+            FROM movements
+            WHERE transaction_date >= (to_date(%s,'YYYYMM') - interval '11 months') AT TIME ZONE 'Europe/Madrid'
+              AND transaction_date < (to_date(%s,'YYYYMM') + interval '1 month') AT TIME ZONE 'Europe/Madrid'
+            ORDER BY transaction_date
+        """, (company_code, company_code, period_yyyymm, period_yyyymm)).fetchall()
         # Accounting data for chargeback orders (to get order_date, country, amount)
-        cb_order_names = (
-            [r["order_name"] for r in shopify_cb_rows if r["order_name"]]
-            + [r["order_name"] for r in paypal_cb_rows if r["order_name"]]
-        )
+        cb_order_names = sorted({r["order_name"] for r in disputes if r["order_name"]})
         if cb_order_names:
             cb_acct_rows = conn.execute(
                 f"""
@@ -1077,6 +890,26 @@ def build_reconciliation(
     shopify_pay: dict[str, dict] = {r["order_name"]: dict(r) for r in shopify_pay_rows}
     paypal_pay: dict[str, dict] = {r["order_name"]: dict(r) for r in paypal_pay_rows}
 
+    card_movements = []
+    for r in issued:
+        name = r["name"]
+        if any(a["order_name"] == name for a in acct_rows):
+            continue
+        channels = [pay for pay in (shopify_pay, paypal_pay) if name in pay]
+        if len(channels) == 1 and channels[0][name]["importe_pago"] == r["gross"] > 0:
+            card_movements.append(dict(name=name, kind="Issue", amount=r["gross"], allocated=None))
+            del channels[0][name]
+        elif r["period"] == period_yyyymm:
+            card_movements.append(dict(name=name, kind="Issue pending", amount=r["gross"], allocated=None))
+
+    card_accounted = {r["order_name"]: r["total"] for r in gift_card_only_rows}
+    for r in acct_rows:
+        if r["gift_card"]:
+            name = r["order_name"]
+            card_accounted[name] = _split_card(r, cards.get(name))
+    for name, amount in card_accounted.items():
+        card_movements.append(dict(name=name, kind="Redeem / refund", amount=cards.get(name), allocated=amount))
+
     # -- Accounting dict, split by channel --
     # payment_gateway_names lists ALL attempted gateways (including failed ones),
     # so an order with ["shopify_payments","paypal"] means one gateway failed and
@@ -1096,6 +929,10 @@ def build_reconciliation(
                 paypal_acct[r["order_name"]] = dict(r)
             elif in_shopify_pay and not in_paypal_pay:
                 shopify_acct[r["order_name"]] = dict(r)
+            elif r["gift_card"]:
+                # Ambiguous split: refuse to double-book or guess the cash leg.
+                if r["importe_contab"]:
+                    raise ValueError(f"Unresolved mixed gift-card payment: {r['order_name']}")
             else:
                 # Both or neither: add to both channels
                 shopify_acct[r["order_name"]] = dict(r)
@@ -1138,7 +975,7 @@ def build_reconciliation(
         for name in sorted(all_names):
             a, p = acct.get(name), pay.get(name)
             row = _make_row(a, p, name)
-            if a and not p:
+            if a and not p and row.accounting_amount:
                 result.only_accounting.append(row)
             elif p and not a:
                 if row.payment_amount:
@@ -1154,68 +991,64 @@ def build_reconciliation(
     # -- Chargeback inventory --
     chargeback_inventory: list[ChargebackInventoryRow] = []
 
-    def _cb_status(has_reversal: bool, days: int | None) -> str:
-        if has_reversal:
-            return CB_WON
-        if days is not None and days >= CB_LOST_DAYS:
-            return CB_LOST
-        return CB_OPEN
+    grouped = {}
+    dispute_movements = []
+    for r in disputes:
+        kind = r["event"]
+        amt = _qdec(r["amount"]) or Decimal(0)
+        fee = _qdec(r["fee"]) or Decimal(0)
+        if kind in {"T0114", "chargeback_fee"}:
+            fee, amt = -amt, Decimal(0)
+        elif kind in {"T1110", "T1111"} or (kind == "T1106" and r["state"] != "S"):
+            amt = fee = Decimal(0)
+        if r["day"].strftime("%Y%m") == period_yyyymm:
+            dispute_movements.append(dict(r, principal=amt, fee_cost=fee))
+        if not r["order_name"] or kind in {"T0114", "chargeback_fee"}:
+            continue
+        if r["currency"] != currency:
+            continue  # never combine foreign principal in a local-currency total
+        key = (r["channel"], r["order_name"])
+        if kind == "T1111" and key not in grouped:
+            continue
+        item = grouped.setdefault(key, dict(debit=Decimal(0), credit=Decimal(0), start=None, end=None))
+        if amt < 0 or kind == "T1110":
+            item["start"] = item["start"] or r["day"]
+            item["debit"] += amt
+        elif amt > 0:
+            item["end"] = r["day"]
+            item["credit"] += amt
+        if kind == "T1110":
+            item["hold"] = r["amount"]
+        if kind == "T1111":
+            item.pop("hold", None)
+        if kind == "T1106" and amt < 0:
+            item["reversed"] = True
+        item["id"] = r["order_id"]
 
-    for r in shopify_cb_rows:
-        name     = r["order_name"]
-        acct     = cb_acct_map.get(name)
-        days     = int(r["days_open"]) if r["days_open"] is not None else None
-        has_rev  = bool(r.get("reversal_date"))
-        w_amt    = _qdec(r["withdrawal_amount"])   # negative (Shopify stores as negative)
-        v_amt    = _qdec(r["reversal_amount"])      # positive (money returned)
-        net      = (w_amt + (v_amt or Decimal("0"))).quantize(Decimal("0.01")) if w_amt else None
+    today = datetime.now(ZoneInfo("Europe/Madrid")).date()
+    for (channel, name), item in grouped.items():
+        acct = cb_acct_map.get(name)
+        start, end = item["start"], item["end"]
+        debit, credit = item["debit"], item["credit"]
+        days = ((end if end and debit + credit == 0 else today) - start).days if start else None
+        status = _dispute_status(debit, credit, days)
+        if item.get("reversed") and debit + credit < 0:
+            status = "Payment reversed"
+        elif not debit and item.get("hold"):
+            status = CB_OPEN
         chargeback_inventory.append(ChargebackInventoryRow(
-            channel="Shopify",
-            order_name=name,
+            channel=channel, order_name=name,
             order_date=str(acct["order_date"]) if acct else None,
-            shipping_country_code=str(acct["shipping_country_code"]) if acct else None,
-            currency=str(acct["currency"]) if acct else currency,
+            shipping_country_code=acct["shipping_country_code"] if acct else None,
+            currency=currency,
             accounting_amount=_qdec(acct["importe_contab"]) if acct else None,
-            withdrawal_date=r["withdrawal_date"],
-            withdrawal_amount=w_amt,
-            reversal_date=r["reversal_date"] or None,
-            reversal_amount=v_amt if v_amt and v_amt != Decimal("0") else None,
-            net_impact=net,
-            days_open=days,
-            status=_cb_status(has_rev, days),
-            shopify_url=_shopify_url(pedido_id_map.get(name), r.get("order_id")),
+            withdrawal_date=start.strftime("%d/%m/%Y") if start else None,
+            withdrawal_amount=debit or None,
+            reversal_date=end.strftime("%d/%m/%Y") if end else None,
+            reversal_amount=credit or None, net_impact=debit + credit, days_open=days,
+            status=status, shopify_url=_shopify_url(pedido_id_map.get(name), item["id"]),
         ))
-
-    for r in paypal_cb_rows:
-        name    = r["order_name"]
-        acct    = cb_acct_map.get(name)
-        days    = int(r["days_open"]) if r["days_open"] is not None else None
-        has_rev = bool(r.get("reversal_date"))
-        w_amt = _qdec(r["withdrawal_amount"])
-        v_amt = _qdec(r["reversal_amount"])
-        net   = (w_amt + (v_amt or Decimal("0"))).quantize(Decimal("0.01")) if w_amt else None
-        chargeback_inventory.append(ChargebackInventoryRow(
-            channel="PayPal",
-            order_name=name,
-            order_date=str(acct["order_date"]) if acct else None,
-            shipping_country_code=str(acct["shipping_country_code"]) if acct else None,
-            currency=str(acct["currency"]) if acct else currency,
-            accounting_amount=_qdec(acct["importe_contab"]) if acct else None,
-            withdrawal_date=r["withdrawal_date"],
-            withdrawal_amount=w_amt,
-            reversal_date=r["reversal_date"] or None,
-            reversal_amount=v_amt if v_amt and v_amt != Decimal("0") else None,
-            net_impact=net,
-            days_open=days,
-            status=_cb_status(has_rev, days),
-            shopify_url=_shopify_url(pedido_id_map.get(name), None),
-        ))
-
-    # Sort: lost first, then open, then won; within each group newest first
-    _status_order = {CB_LOST: 0, CB_OPEN: 1, CB_WON: 2}
-    chargeback_inventory.sort(
-        key=lambda x: (_status_order.get(x.status, 9), x.withdrawal_date or "")
-    )
+    chargeback_inventory.sort(key=lambda x: (x.status == CB_WON, x.order_name))
 
     b2b_orders: list[B2BOrderRow] = [
         B2BOrderRow(
@@ -1253,12 +1086,8 @@ def build_reconciliation(
     paypal_payment_total = sum(
         (_qdec(_dec(v["importe_pago"])) or _D0 for v in paypal_pay.values()), _D0
     ).quantize(Decimal("0.01"))
-    gift_card_accounting_total = sum(
-        (_qdec(r["total"]) or _D0 for r in gift_card_only_rows), _D0
-    ).quantize(Decimal("0.01"))
-    # Gift-card-only orders are fully settled against gift card balance, so for
-    # the summary bridge we treat the redeemed amount as collected by that channel.
-    gift_card_payment_total = gift_card_accounting_total
+    gift_card_accounting_total = sum(card_accounted.values(), _D0)
+    gift_card_payment_total = sum((cards.get(name) or _D0 for name in card_accounted), _D0)
 
     exchange_operations = []
     for family in exchange_groups:
@@ -1285,4 +1114,6 @@ def build_reconciliation(
         gift_card_accounting_total=gift_card_accounting_total,
         gift_card_payment_total=gift_card_payment_total,
         exchange_operations=exchange_operations,
+        card_movements=card_movements,
+        dispute_movements=dispute_movements,
     )

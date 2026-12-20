@@ -78,10 +78,12 @@ def load_consolidation_adjustments(database_url: str, year: int) -> tuple[tuple[
     return tuple((str(period), Decimal(str(amount)), str(notes or "")) for period, amount, notes in rows)
 
 
-def collect_pyg_consolidated_data(*, year: int, database_url: str | None) -> ConsolidatedPygBundle:
+def collect_pyg_consolidated_data(*, year: int, database_url: str | None, published_sl: bytes | None = None) -> ConsolidatedPygBundle:
     if not database_url:
         return ConsolidatedPygBundle(year=year, generated_at=datetime.now(UTC))
-    sl = get_cached_pyg_bundle(company="sl", year=year, database_url=database_url, builder=collect_pyg_sl_data)
+    sl = (collect_pyg_sl_data(year=year, database_url=database_url, published=published_sl)
+          if published_sl is not None else
+          get_cached_pyg_bundle(company="sl", year=year, database_url=database_url, builder=collect_pyg_sl_data))
     ltd = get_cached_pyg_bundle(company="ltd", year=year, database_url=database_url, builder=collect_pyg_ltd_data)
     inc = get_cached_pyg_bundle(company="inc", year=year, database_url=database_url, builder=collect_pyg_inc_data)
     return ConsolidatedPygBundle(year=year, generated_at=datetime.now(UTC), sl_bundle=sl, ltd_bundle=ltd, inc_bundle=inc,
@@ -150,12 +152,14 @@ def _aggregate_all(
             c, a = fx.convert(amount=row.amount_net, source_currency=row.currency, reporting_currency="EUR", yyyymm=row.yyyymm)
             sl_amounts[(row.yyyymm, "supplies")] += c.amount_reporting; fx_audit.append(a)
         for row in b.service_rows:
-            if row.line_item in {"Ltd", "Inc"}:
-                # Shared services interco: excluded entirely from consolidated
+            if row.line_item in {"Ltd", "Inc"} or row.detail in {"renting_cnc", "renting_coche"}:
+                # Same consolidation perimeter as the published PYG and cell detail.
                 continue
             c, a = fx.convert(amount=row.amount_net, source_currency=row.currency, reporting_currency="EUR", yyyymm=row.yyyymm)
             sl_amounts[(row.yyyymm, "services_ext")] += c.amount_reporting; fx_audit.append(a)
         for row in b.expense_rows:
+            if row.supplier_code == "BBVACNC" and row.subcategory in {"manufacturing", "administration"}:
+                continue
             if row.subcategory in {"manufacturing", "logistics", "royalties", "marketing", "staff", "administration", "technology", "travel_expenses", "amortization", "office", "otros_gastos"}:
                 c, a = fx.convert(amount=row.amount_net, source_currency=row.currency, reporting_currency="EUR", yyyymm=row.yyyymm)
                 sl_amounts[(row.yyyymm, row.subcategory)] += c.amount_reporting; fx_audit.append(a)

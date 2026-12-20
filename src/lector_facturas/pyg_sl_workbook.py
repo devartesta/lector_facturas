@@ -26,7 +26,7 @@ from lector_facturas.pyg_daily_sales import (
     SHOPIFY_DAILY_AVERAGE_LABEL,
     excel_daily_sales_formula,
 )
-from lector_facturas.period_lock import frozen_periods
+from lector_facturas.period_lock import frozen_periods, is_sales_period_closed
 from lector_facturas.sales_normalization import normalize_sl_sales_detail_row
 
 
@@ -127,6 +127,8 @@ class PygSlDataBundle:
     # scope → {yyyymm → gross_amount}: royalties desglosados por región (uk, us)
     royalties_by_scope: dict[str, dict[str, Decimal]] = field(default_factory=dict)
     shared_services_breakdown: dict[tuple[str, str, str], Decimal] = field(default_factory=dict)
+    closed_shopify: tuple[tuple, ...] = ()
+    closed_refunds: tuple[tuple, ...] = ()
 
 
 def _normalize_company_name(value: str) -> str:
@@ -160,7 +162,39 @@ def _ordered_shopify_markets(rows: list[StageRow]) -> tuple[str, ...]:
     return tuple(ordered + extras) if "XX" not in seen else tuple(ordered[:-1] + extras + ["XX"])
 
 
-def _collect_sl_shopify_sales_rows(*, conn: Any, year: int) -> list[dict[str, Any]]:
+def _published_sl_history(content: bytes, closed: set[str], frozen: list[dict]):
+    """Keep the original reporting EUR, rate, source and refunds. Never reprice a close."""
+    from io import BytesIO
+    from openpyxl import load_workbook
+    wb = load_workbook(BytesIO(content), read_only=True, data_only=False)
+    try:
+        rows = tuple(r for r in wb["i-shopify-sl"].values if str(r[0]) in closed)
+        name = "i-shopify-refunds-sl"
+        # This is an existing audit annex, never a second reduction in sales.
+        refunds = tuple(r for r in wb[name].values if str(r[0]).isdigit()) if name in wb else ()
+    finally:
+        wb.close()
+    totals = {}
+    for row in rows:
+        if (len(row) < 10 or row[1] != "SL" or not row[2] or row[6] != "EUR"
+                or not isinstance(row[8], (int, float))):
+            raise ValueError(f"Invalid published SL sale: {row[0]}")
+        key = str(row[0]), row[2]
+        totals[key] = totals.get(key, Decimal(0)) + Decimal(str(row[8]))
+    missing = closed - {month for month, _ in totals}
+    if missing:
+        raise ValueError(f"Missing published SL sales: {sorted(missing)}")
+    expected = {(r["order_month_yyyymm"], r["shipping_country_code"]): Decimal(str(r["amount_net"]))
+                for r in frozen if r["order_month_yyyymm"] in closed}
+    captured = {month for month, _ in expected}
+    changed = {key[0] for key in totals.keys() | expected.keys()
+               if key[0] in captured and totals.get(key, 0) != expected.get(key, 0)}
+    if changed:
+        raise ValueError(f"SL monthly close differs from published PYG: {sorted(changed)}")
+    return rows, refunds
+
+
+def _collect_sl_shopify_sales_rows(*, conn: Any, year: int, skip_periods=frozenset()) -> list[dict[str, Any]]:
     from lector_facturas.inc_sales_accounting import payout_backed_sales_detail_sql
     amount_currency_sql = """
         CASE
@@ -208,10 +242,10 @@ def _collect_sl_shopify_sales_rows(*, conn: Any, year: int) -> list[dict[str, An
     ).fetchall()
     table_names = [str(row["tablename"]) for row in table_rows]
     frozen = frozen_periods(conn, company_code=COMPANY_CODE, year=year)
-    frozen_rows = _frozen_sl_sales_rows(conn=conn, periods=frozen)
-    table_names = [name for name in table_names if name[-6:] not in frozen]
+    frozen_rows = _frozen_sl_sales_rows(conn=conn, periods=frozen - skip_periods)
+    table_names = [name for name in table_names if name[-6:] not in frozen | skip_periods]
     if not table_names:
-        if frozen_rows:
+        if frozen_rows or skip_periods:
             return frozen_rows
         return conn.execute(
             f"""
@@ -372,7 +406,7 @@ def _merge_sl_sales_rows(
     ]
 
 
-def collect_pyg_sl_data(*, year: int, database_url: str | None) -> PygSlDataBundle:
+def collect_pyg_sl_data(*, year: int, database_url: str | None, published: bytes | None = None) -> PygSlDataBundle:
     if not database_url or psycopg is None:
         return PygSlDataBundle(year, datetime.now(UTC), (), (), (), (), (), (), (), (), tuple(DEFAULT_SHOPIFY_MARKETS))
     from lector_facturas.sales_month_close import preserve_closed_sales_year
@@ -403,7 +437,16 @@ def collect_pyg_sl_data(*, year: int, database_url: str | None) -> PygSlDataBund
         # Use the VAT detail as the canonical EU sales source. The aggregated
         # finance.ventas_pyg table does not retain payment gateways, so it
         # cannot distinguish Shopify Rever transactions from legacy Rever.
-        sales = _collect_sl_shopify_sales_rows(conn=conn, year=year)
+        closed = set()
+        history, refunds = (), ()
+        if published is not None:
+            closed = {p for p in month_keys(year) if is_sales_period_closed(p)}
+            captured = frozen_periods(conn, company_code=COMPANY_CODE, year=year) & closed
+            frozen = _frozen_sl_sales_rows(conn=conn, periods=captured)
+            if captured - {r["order_month_yyyymm"] for r in frozen}:
+                raise ValueError("Empty SL close; cannot verify publication")
+            history, refunds = _published_sl_history(published, closed, frozen)
+        sales = _collect_sl_shopify_sales_rows(conn=conn, year=year, skip_periods=closed)
         docs = conn.execute(
             """
             SELECT period_yyyymm, supplier_code, billed_company_name, division_invoice, document_type, currency_code, net_amount AS amount_net, invoice_number, drive_url, billing_period_end, invoice_date, parser_name
@@ -521,7 +564,8 @@ def collect_pyg_sl_data(*, year: int, database_url: str | None) -> PygSlDataBund
         ).fetchall()
     supplier_map = {str(row["supplier_code"]): row for row in suppliers}
     excluded_sl_artlink_refs = _artlink_stock_reference_keys(artlink_stock_refs)
-    shopify_rows: list[StageRow] = []
+    shopify_rows = [StageRow(str(r[0]), COMPANY_CODE, r[2], r[3], Decimal(str(r[8])), "EUR", r[9])
+                    for r in history]
     marketplace_rows: list[StageRow] = []
     rappel_rows: list[StageRow] = []
     supplies_rows: list[StageRow] = []
@@ -641,7 +685,7 @@ def collect_pyg_sl_data(*, year: int, database_url: str | None) -> PygSlDataBund
         expense_rows=tuple(expense_rows),
         royalties_by_scope=royalties_by_scope,
     )
-    return PygSlDataBundle(year, datetime.now(UTC), tuple(shopify_rows), tuple(marketplace_rows), tuple(rappel_rows), tuple(supplies_rows), tuple(service_rows), tuple(expense_rows), payment_fee_rows, provider_rows, _ordered_shopify_markets(shopify_rows), otros_ingresos_by_period=otros_ingresos_by_period, diferencias_divisas_by_period=diferencias_divisas_by_period, royalties_by_scope=royalties_by_scope, shared_services_breakdown=shared_services_breakdown)
+    return PygSlDataBundle(year, datetime.now(UTC), tuple(shopify_rows), tuple(marketplace_rows), tuple(rappel_rows), tuple(supplies_rows), tuple(service_rows), tuple(expense_rows), payment_fee_rows, provider_rows, _ordered_shopify_markets(shopify_rows), otros_ingresos_by_period=otros_ingresos_by_period, diferencias_divisas_by_period=diferencias_divisas_by_period, royalties_by_scope=royalties_by_scope, shared_services_breakdown=shared_services_breakdown, closed_shopify=history, closed_refunds=refunds)
 
 
 def build_pyg_sl_workbook(bundle: PygSlDataBundle, output_path: Path) -> Path:
@@ -651,7 +695,9 @@ def build_pyg_sl_workbook(bundle: PygSlDataBundle, output_path: Path) -> Path:
     wb.calculation.fullCalcOnLoad = True
     wb.calculation.forceFullCalc = True
     fx_service = EcbFxService()
-    shopify_sheet_rows, shopify_fx_rows = _stage_rows_with_fx(bundle.shopify_rows, reporting_currency=REPORTING_CURRENCY, fx_service=fx_service)
+    open_rows = bundle.shopify_rows[len(bundle.closed_shopify):]
+    shopify_sheet_rows, shopify_fx_rows = _stage_rows_with_fx(open_rows, reporting_currency=REPORTING_CURRENCY, fx_service=fx_service)
+    shopify_sheet_rows = [list(r) for r in bundle.closed_shopify] + shopify_sheet_rows
     marketplace_sheet_rows, marketplace_fx_rows = _stage_rows_with_fx(bundle.marketplace_rows, reporting_currency=REPORTING_CURRENCY, fx_service=fx_service)
     rappel_sheet_rows, rappel_fx_rows = _stage_rows_with_fx(bundle.rappel_rows, reporting_currency=REPORTING_CURRENCY, fx_service=fx_service)
     supplies_sheet_rows, supplies_fx_rows = _stage_rows_with_fx(bundle.supplies_rows, reporting_currency=REPORTING_CURRENCY, fx_service=fx_service)
@@ -679,6 +725,10 @@ def build_pyg_sl_workbook(bundle: PygSlDataBundle, output_path: Path) -> Path:
         ["pct_admin_us", 0.10],
     ])
     _sheet(wb, "i-shopify-sl", ["yyyymm", "entity", "line_item", "detail", "amount_original", "currency_original", "reporting_currency", "fx_rate", "amount_reporting", "source", "invoice_number", "drive_url"], shopify_sheet_rows)
+    if bundle.closed_refunds:
+        _sheet(wb, "i-shopify-refunds-sl", ["yyyymm", "entity", "line_item", "detail", "amount_original",
+               "currency_original", "reporting_currency", "fx_rate", "amount_reporting", "source", "order_name",
+               "drive_url"], [list(r) for r in bundle.closed_refunds])
     _sheet(wb, "i-marketplaces-sl", ["yyyymm", "entity", "line_item", "detail", "amount_original", "currency_original", "reporting_currency", "fx_rate", "amount_reporting", "source", "invoice_number", "drive_url"], marketplace_sheet_rows)
     _sheet(wb, "i-rappels-sl", ["yyyymm", "entity", "line_item", "detail", "amount_original", "currency_original", "reporting_currency", "fx_rate", "amount_reporting", "source", "invoice_number", "drive_url"], rappel_sheet_rows)
     _sheet(wb, "i-supplies-sl", ["yyyymm", "entity", "line_item", "detail", "amount_original", "currency_original", "reporting_currency", "fx_rate", "amount_reporting", "source", "invoice_number", "drive_url"], supplies_sheet_rows)

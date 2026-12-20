@@ -78,15 +78,17 @@ def _find_row(ws, label: str, column: str = "C") -> int:
     raise AssertionError(f"Label not found: {label}")
 
 
-def test_sl_sales_source_retains_rever_gateway_filter() -> None:
+def test_sl_sales_source_requires_rever_payment_evidence() -> None:
     conn = _FakeSalesConnection()
 
     assert _collect_sl_shopify_sales_rows(conn=conn, year=2026) == []
 
     sql = "\n".join(conn.queries)
     assert "finance.ventas_pyg" not in sql
-    assert "payment_gateway_names" in sql
-    assert "@> '[\"shopify_payments\"]'::jsonb" in sql
+    assert "invoices.shopify_payout_transactions" in sql
+    assert "invoices.paypal_transactions_raw" in sql
+    assert "COALESCE(d.is_rever_tag,0)=0" in sql
+    assert "EXISTS (SELECT 1 FROM paid_orders" in sql
     assert "jsonb_build_object" in sql
     assert "j.raw_json AS _raw_json" not in sql
 
@@ -165,15 +167,20 @@ def test_build_pyg_sl_workbook_creates_expected_sheets_and_formulas(tmp_path: Pa
         params_ws[f"A{row}"].value: params_ws[f"B{row}"].value
         for row in range(2, params_ws.max_row + 1)
     }
-    assert params["pct_staff_uk"] == 0.15
+    assert params["pct_staff_uk"] == 0.10
     assert params["pct_staff_us"] == 0.1
-    assert params["pct_admin_uk"] == 0.15
+    assert params["pct_admin_uk"] == 0.10
     assert params["pct_admin_us"] == 0.1
     shared_detail_ws = workbook["i-shared-services-sl"]
     assert shared_detail_ws["K3"].value == "2026-0001"
     assert shared_detail_ws["K3"].hyperlink.target == "https://drive.google.com/file/d/shared-service/view"
     assert shared_detail_ws.column_dimensions["L"].hidden is True
     shared_ws = workbook["shared-services"]
+    # The current parameter does not replace the historical Jan-Jul allocation.
+    for key in ("pct_staff_uk", "pct_admin_uk"):
+        row = next(c.row for c in shared_ws["M"] if key in str(c.value))
+        assert shared_ws[f"D{row}"].value.endswith("*0.15")
+        assert shared_ws[f"K{row}"].value.endswith("*0.1")
     assert shared_ws["B4"].value == "ver facturas"
     assert shared_ws["B4"].hyperlink.target == "#'i-shared-services-sl'!A1"
     fx_ws = workbook["fx-rates"]

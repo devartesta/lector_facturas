@@ -32,6 +32,7 @@ from lector_facturas.payment_reconciliation import (
     CB_LOST_DAYS,
     CB_OPEN,
     CB_WON,
+    COMPANY_CURRENCY,
     ChannelReconciliation,
     ChargebackInventoryRow,
     GiftCardRow,
@@ -162,6 +163,30 @@ def build_reconciliation_workbook(
     _add_bank_transfer_sheet(wb, report, month_label, existing_payments=existing_payments, existing_comments=existing_comments)
     _add_chargeback_sheet(wb, report, month_label, existing_comments=existing_comments)
     _add_gift_card_sheet(wb, report, month_label)
+    if report.card_movements or report.dispute_movements:
+        ws = wb.create_sheet("Payment movements")
+        ws.append(["Order", "Channel", "Event", "Date", "Currency", "Source amount",
+                   "Dispute principal", "Fee cost", "Sale paid by card", "Status"])
+        for r in report.card_movements:
+            issued = r["kind"] == "Issue"
+            ws.append([r["name"], "Gift card", r["kind"], None, COMPANY_CURRENCY[report.company_code],
+                       r["amount"], None, None, r["allocated"],
+                       "Stored balance" if issued else "Matched" if r["amount"] is not None
+                       and r["amount"] == r["allocated"] else "Review"])
+        for r in report.dispute_movements:
+            ws.append([r["order_name"], r["channel"], r["event"], r["day"], r["currency"],
+                       r["amount"], r["principal"], r["fee_cost"], None, r["state"]])
+        for col, width in zip("ABCDEFGHIJ", [18, 15, 26, 15, 13, 19, 21, 14, 21, 20]):
+            ws.column_dimensions[col].width = width
+        for row in ws:
+            for cell in row:
+                if cell.row == 1:
+                    cell.font = BOLD
+                    cell.fill = COL_HDR_FILL
+                elif 6 <= cell.column <= 9:
+                    cell.number_format = MONEY_FMT
+        ws.freeze_panes = "B2"
+        ws.auto_filter.ref = ws.dimensions
     if report.exchange_operations:
         ws = wb.create_sheet("REVER operations")
         ws.append([f"REVER economic operations - {month_label} - {report.company_code}"])
@@ -295,7 +320,7 @@ def _add_summary_sheet(
     _cell(row, 5, float(report.gift_card_accounting_total) if report.gift_card_accounting_total else None, align=RIGHT, fmt=MONEY_FMT)
     _cell(row, 6, float(b2b_acct) if b2b_acct else None, align=RIGHT, fmt=MONEY_FMT)
     _cell(row, 7, f"=C{row}+D{row}+E{row}+F{row}", font=BOLD, align=RIGHT, fmt=MONEY_FMT)
-    _cell(row, 8, "Net accounting sales (including refunds). Gift Cards = orders paid entirely with gift card. Bank Transfer = manual orders for the period.",
+    _cell(row, 8, "Net sales. Gift Cards includes confirmed portions of mixed payments. Issues and disputes are reported separately.",
           font=ITALIC_GREY, align=LEFT_WRAP)
     row += 1
 
@@ -464,8 +489,15 @@ def _add_summary_sheet(
          f"In dispute (< {CB_LOST_DAYS}d) — confirm status in PayPal portal."),
         ("PayPal", CB_LOST_FILL,
          sum(1 for r in paypal_cbs if r.status == CB_LOST),
-         f"Likely lost (> {CB_LOST_DAYS}d no T1112): impact {_cb_impact(paypal_cbs, CB_LOST):,.2f} — confirm in PayPal."),
+         f"Unresolved for at least {CB_LOST_DAYS} days — confirm in PayPal."),
     ]
+    for channel, items in (("Shopify Payments", shopify_cbs), ("PayPal", paypal_cbs)):
+        for status in ("Partial recovery", "Payment reversed", "Review", CB_WON):
+            if status == CB_WON and channel == "Shopify Payments":
+                continue
+            count = sum(r.status == status for r in items)
+            if count:
+                cb_summary.append((channel, CB_OPEN_FILL, count, f"{status}: {_cb_impact(items, status):,.2f}"))
     for ch_lbl, r_fill, count, note in cb_summary:
         _sh(row)
         _cell(row, 1, ch_lbl, font=BOLD,                               fill=r_fill)
@@ -566,7 +598,7 @@ def _add_chargeback_sheet(
         ws, row, last_col,
         title="SHOPIFY PAYMENTS",
         note=("Status detected automatically: 'In dispute' = active hold, no reversal yet; "
-              "'Won' = channel returned the funds (dispute_reversal received)."),
+              "'Won' requires full recovery of the withdrawn principal."),
         items=shopify_cbs,
         paypal_warning=False,
         existing_comments=existing_comments,
@@ -576,9 +608,7 @@ def _add_chargeback_sheet(
     row = _write_cb_section(
         ws, row, last_col,
         title="PAYPAL",
-        note=("⚠ PayPal does not generate a 'dispute resolved' transaction in our data (no T1112). "
-              "All disputes appear as 'In dispute' even if already closed. "
-              "Confirm actual status in the PayPal Resolution Center."),
+        note="Temporary holds are not settled losses. Releases do not establish a win. Confirm status with PayPal.",
         items=paypal_cbs,
         paypal_warning=True,
         existing_comments=existing_comments,

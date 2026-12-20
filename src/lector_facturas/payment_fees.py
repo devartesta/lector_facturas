@@ -643,6 +643,7 @@ class ShopifyPaymentsClient:
               cancelledAt
               transactions {
                 id
+                gateway
                 kind
                 status
                 processedAt

@@ -290,6 +290,7 @@ class PygConsistencyTests(unittest.TestCase):
             patch("lector_facturas.pyg_snapshot._build_ltd_snapshot", return_value=ltd_snapshot),
             patch("lector_facturas.pyg_snapshot._build_inc_snapshot", return_value=inc_snapshot),
             patch("lector_facturas.pyg_snapshot.collect_pyg_sl_data", return_value=sl_bundle),
+            patch("lector_facturas.pyg_snapshot.load_consolidation_adjustments", return_value=()),
         ):
             snapshot = _build_consolidated_snapshot(months=["202601"], database_url="postgres://ignored", settings=None)
 

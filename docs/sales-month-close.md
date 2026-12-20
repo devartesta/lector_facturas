@@ -27,6 +27,35 @@ de solo lectura por sociedad: PyG web y Excel, ventas, conciliación y extractos
 derechos de cobro, liquidaciones, comisiones y consolidado. Guarda un informe
 con diferencias al céntimo y sus casos. No modifica cierres ni envía correos.
 
+## Publicación anual de SL y consolidado
+
+Al actualizar un PyG ya publicado se conservan las líneas históricas del propio
+PyG (incluidos origen, moneda, tipo, EUR y anexo de reembolsos). El anexo no se
+vuelve a restar. Se comprueba cada país con la captura mensual disponible. Una
+diferencia detiene la actualización: el PyG anual no sustituye al cierre mensual.
+El consolidado usa los EUR publicados sin volver a convertir las monedas. Se
+excluyen los renting internos y BBVACNC del consolidado, no de la sociedad.
+Se valida la versión anterior antes de actualizar en el mismo ID de Drive.
+
+Revisión 20/12/2026, sin autorización de cambio histórico: noviembre SL publicado
+422.900,03 EUR, cierre mensual y detalle congelado 423.600,87 EUR. Diferencia
++700,84 EUR: 12 movimientos REVER (+685,48) y AS-129100 (+15,36). Por país:
+ES +454,58; DE +207,35; FR +23,55; NL +15,36. No imputar la diferencia a diciembre.
+
+## Tarjetas y disputas en la conciliación
+
+La emisión de una tarjeta sin otros productos se separa del cobro de ventas
+solo con cobro íntegro verificado. El canje se contrasta con transacciones
+exitosas de Shopify por fecha Madrid y moneda de la sociedad, descontando
+reembolsos. No se infiere un canje a partir del total del pedido.
+
+En Payment movements se distinguen importe original, principal y comisión.
+Las retiradas y recuperaciones de Shopify no son ventas ni refunds; un abono
+parcial no cierra el caso. En PayPal T1110 y T1111 no son pérdidas definitivas,
+T1106 liquidado se muestra con su signo y T0114 como comisión. T1112 no es
+un fallo favorable. Ver https://developer.paypal.com/reports/reference/t-codes.
+No se genera un asiento de gasto ni se reescriben los informes cerrados.
+
 ## Controles de ventas y logística
 
 - El lote de ventas de `daily-data-batch` comprueba la fecha de Madrid y las
