@@ -22,6 +22,58 @@ def test_expense_publication_preserves_closed_sales(sheet):
         _assert_closed_pyg_sales_unchanged(publication(sheet=sheet), publication(amount=10.01, sheet=sheet))
 
 
+@pytest.mark.parametrize("sheet", ["i-ltd", "i-inc"])
+def test_closed_group_total_is_protected(sheet):
+    def content(amount):
+        wb = Workbook()
+        wb.active.title = sheet
+        wb.active.append(["200001", "product_sales", amount])
+        buf = BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+    with pytest.raises(RuntimeError, match="200001"):
+        _assert_closed_pyg_sales_unchanged(content(10), content(11))
+
+
+def test_closed_group_fx_is_protected():
+    def content(rate):
+        wb = Workbook()
+        wb.active.title = "i-sl"
+        wb.create_sheet("fx-rates").append(["200001", "GBP", rate])
+        buf = BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+    with pytest.raises(RuntimeError, match="200001"):
+        _assert_closed_pyg_sales_unchanged(content(.85), content(.86))
+
+
+def test_legacy_group_sales_keep_prior_total_and_country_only():
+    from lector_facturas.pyg_consolidated_workbook import _preserve_group_sales
+    wb = Workbook()
+    wb.active.title = "i-ltd"
+    wb.create_sheet("i-inc")
+    for tab, country in [("i-ltd", "gb"), ("i-inc", "us")]:
+        for period in ("202610", "209912"):
+            wb[tab].append([period, "product_sales", 100])
+            wb[tab].append([period, "shopify_" + country, 100])
+    buf = BytesIO()
+    wb.save(buf)
+    def rows(country):
+        return [["202610", "product_sales", 105], ["202610", "shopify_" + country, 105],
+                ["202610", "logistics", 5], ["209912", "product_sales", 111],
+                ["209912", "shopify_" + country, 111]]
+    ltd, inc = rows("gb"), rows("us")
+    for _ in range(2):
+        _preserve_group_sales(buf.getvalue(), ltd, inc)
+        assert [r[2] for r in ltd] == [100, 100, 5, 111, 111]
+        assert [r[2] for r in inc] == [100, 100, 5, 111, 111]
+    wb["i-ltd"]["C1"] = 99
+    buf = BytesIO()
+    wb.save(buf)
+    with pytest.raises(ValueError, match="202610"):
+        _preserve_group_sales(buf.getvalue(), ltd, inc)
+
+
 def test_published_sl_history_keeps_original_currency_and_checks_freeze():
     from lector_facturas.pyg_sl_workbook import _published_sl_history
     wb = Workbook()

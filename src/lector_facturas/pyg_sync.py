@@ -83,13 +83,14 @@ def _assert_closed_pyg_sales_unchanged(previous: bytes, generated: bytes) -> Non
         result = {}
         try:
             for name in workbook.sheetnames:
-                if not (name.startswith("i-shopify-") or name in {"i-sl", "i-ltd", "i-inc"}):
+                if not (name.startswith("i-shopify-") or name in {"i-sl", "i-ltd", "i-inc"}
+                        or (name == "fx-rates" and "i-sl" in workbook.sheetnames)):
                     continue
                 for row in workbook[name].values:
                     period = str(row[0] or "")
                     if not re.fullmatch(r"[0-9]{6}", period) or not is_sales_period_closed(period):
                         continue
-                    if name in {"i-sl", "i-ltd", "i-inc"} and not str(row[1] or "").startswith(("shopify", "marketplace", "rappel", "supplies", "services")):
+                    if name in {"i-sl", "i-ltd", "i-inc"} and not str(row[1] or "").startswith(("product_sales", "shopify", "marketplace", "rappel", "supplies", "services")):
                         continue
                     values = list(row)
                     while values and values[-1] is None:
@@ -369,7 +370,7 @@ def sync_pyg_consolidated_to_drive(
     if previous_sl is None and is_sales_period_closed(f"{year}01"):
         raise ValueError("Missing published SL PyG; refusing to reconstruct closed sales")
     bundle = collect_pyg_consolidated_data(year=year, database_url=database_url, published_sl=previous_sl)
-    build_pyg_consolidated_workbook(bundle, output_path)
+    build_pyg_consolidated_workbook(bundle, output_path, published=publication[1])
     created = _publish_pyg_revision(client, target_folder_id, target_name, publication, output_path.read_bytes())
     return PygConsolidatedSyncResult(
         year=year,

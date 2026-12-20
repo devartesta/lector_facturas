@@ -4,12 +4,14 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from io import BytesIO
+import logging
 from pathlib import Path
 import json
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.hyperlink import Hyperlink
@@ -19,6 +21,7 @@ from lector_facturas.pyg_inc_workbook import PygIncDataBundle, collect_pyg_inc_d
 from lector_facturas.pyg_ltd_workbook import PygLtdDataBundle, collect_pyg_ltd_data
 from lector_facturas.pyg_sl_workbook import PygSlDataBundle, collect_pyg_sl_data
 from lector_facturas.pyg_data_cache import get_cached_pyg_bundle
+from lector_facturas.period_lock import is_sales_period_closed
 from lector_facturas.pyg_daily_sales import (
     SHOPIFY_DAILY_AVERAGE_LABEL,
     excel_daily_sales_formula,
@@ -90,7 +93,38 @@ def collect_pyg_consolidated_data(*, year: int, database_url: str | None, publis
                                  reconciliation_adjustments=load_consolidation_adjustments(database_url, year))
 
 
-def build_pyg_consolidated_workbook(bundle: ConsolidatedPygBundle, output_path: Path) -> Path:
+def _preserve_group_sales(published: bytes, ltd_rows: list, inc_rows: list) -> None:
+    """Keep the original group close for documented legacy differences only."""
+    wb = load_workbook(BytesIO(published), read_only=True, data_only=False)
+    try:
+        for sheet, market, periods, rows in (
+            ("i-ltd", "shopify_gb", {"202609", "202610", "202611"}, ltd_rows),
+            ("i-inc", "shopify_us", {"202610"}, inc_rows),
+        ):
+            previous = list(wb[sheet].values)
+            for period in periods:
+                if not is_sales_period_closed(period):
+                    continue
+                old = [r for r in previous if r[0] == period and r[1] in ("product_sales", market)]
+                current = [r for r in rows if r[0] == period and r[1] in ("product_sales", market)]
+                if not old and not current:
+                    continue
+                for pair in (old, current):
+                    if (len(pair) != 2 or {r[1] for r in pair} != {"product_sales", market}
+                            or not isinstance(pair[0][2], (int, float)) or pair[0][2] != pair[1][2]):
+                        raise ValueError(f"Inconsistent consolidated sales: {sheet} {period}")
+                if old[0][2] != current[0][2]:
+                    logging.getLogger(__name__).warning(
+                        "Closed %s %s: keeping published group sales %s; entity sales %s",
+                        sheet, period, old[0][2], current[0][2],
+                    )
+                    for row in current:
+                        row[2] = old[0][2]
+    finally:
+        wb.close()
+
+
+def build_pyg_consolidated_workbook(bundle: ConsolidatedPygBundle, output_path: Path, *, published: bytes | None = None) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook()
     wb.remove(wb.active)
@@ -101,6 +135,8 @@ def build_pyg_consolidated_workbook(bundle: ConsolidatedPygBundle, output_path: 
 
     # ── Aggregate data into flat (yyyymm, line_key, amount) rows ───────────
     sl_rows, ltd_rows, inc_rows, fx_rate_rows = _aggregate_all(bundle, fx)
+    if published is not None and bundle.year == 2026:
+        _preserve_group_sales(published, ltd_rows, inc_rows)
 
     # ── Write data sheets ──────────────────────────────────────────────────
     _write_data_sheet(wb, "i-sl", "amount_eur", sl_rows)

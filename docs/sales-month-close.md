@@ -53,6 +53,23 @@ al detalle mensual. La tabla `finance.ventas_pyg` conserva su perímetro base:
 no hacer otra resta en noviembre ni añadir apuntes de venta, cobro o IVA.
 Los abonos de diciembre AS-129100 y AS-130528 permanecen independientes.
 
+El 20/12/2026 se detectaron diferencias previas entre el consolidado de Drive
+y los PyG individuales. Para poder publicar el mes abierto, solo en los cuatro
+casos siguientes el consolidado conserva sus propias ventas publicadas:
+
+| Sociedad | Mes | Consolidado publicado | PyG individual |
+|---|---|---:|---:|
+| LTD (GBP) | 202609 | 27.038,33 | 26.281,88 |
+| LTD (GBP) | 202610 | 28.048,80 | 28.558,00 |
+| LTD (GBP) | 202611 | 55.815,27 | 56.086,91 |
+| INC (USD) | 202610 | 32.087,06 | 31.888,01 |
+
+Se lee la versión previa del consolidado, no esta tabla. Se comprueba que
+`product_sales` coincide con el país en cada origen y se registra la diferencia.
+No se cambia el histórico de las sociedades, ni se imputa la diferencia a
+diciembre. Las diferencias quedan pendientes de conciliación. Se mantienen
+los controles de ventas, totales y tipos de cambio cerrados antes de publicar.
+
 ## Tarjetas y disputas en la conciliación
 
 La emisión de una tarjeta sin otros productos se separa del cobro de ventas
