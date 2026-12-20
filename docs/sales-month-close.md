@@ -40,7 +40,18 @@ Se valida la versión anterior antes de actualizar en el mismo ID de Drive.
 Revisión 20/12/2026, sin autorización de cambio histórico: noviembre SL publicado
 422.900,03 EUR, cierre mensual y detalle congelado 423.600,87 EUR. Diferencia
 +700,84 EUR: 12 movimientos REVER (+685,48) y AS-129100 (+15,36). Por país:
-ES +454,58; DE +207,35; FR +23,55; NL +15,36. No imputar la diferencia a diciembre.
+ES +454,58; DE +207,35; FR +23,55; NL +15,36.
+
+Instrucción posterior de Adrià, 20/12/2026: conservar noviembre y llevar los
+700,84 EUR netos al PyG de diciembre. Registro por pedido en
+`finance.sl_pyg_sales_carryovers` (carga: `scripts/sl_pyg_carry_202612.sql`).
+El detalle congelado de noviembre YA incluye estas operaciones. Para comparar
+contra el PyG anual publicado, se resta la diferencia solo al leer esa captura
+y se suma al leer diciembre, tanto abierto como congelado. No se aplica otra
+vez a filas copiadas del PyG anual. La suma de los dos meses no cambia frente
+al detalle mensual. La tabla `finance.ventas_pyg` conserva su perímetro base:
+no hacer otra resta en noviembre ni añadir apuntes de venta, cobro o IVA.
+Los abonos de diciembre AS-129100 y AS-130528 permanecen independientes.
 
 ## Tarjetas y disputas en la conciliación
 

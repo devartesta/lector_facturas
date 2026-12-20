@@ -162,6 +162,35 @@ def _ordered_shopify_markets(rows: list[StageRow]) -> tuple[str, ...]:
     return tuple(ordered + extras) if "XX" not in seen else tuple(ordered[:-1] + extras + ["XX"])
 
 
+def _sl_pyg_timing(conn: Any, year: int) -> list[dict]:
+    """Signed bridge from frozen sales to the approved PyG recognition periods."""
+    if not conn.execute("SELECT 1 WHERE to_regclass('finance.sl_pyg_sales_carryovers') IS NOT NULL").fetchall():
+        return []
+    rows = conn.execute("""
+        SELECT v.period AS order_month_yyyymm, c.shipping_country_code,
+               'EUR' AS payment_currency, sum(v.amount) AS amount_net,
+               bool_and(f.source_hash IS NOT DISTINCT FROM c.source_hash) AS verified
+        FROM finance.sl_pyg_sales_carryovers c
+        LEFT JOIN finance.sales_period_freezes f
+          ON f.company_code='SL' AND f.period_yyyymm=c.source_period
+        CROSS JOIN LATERAL (VALUES (c.source_period, -c.net_eur),
+                                   (c.booking_period, c.net_eur)) v(period, amount)
+        WHERE left(v.period,4)=%s
+        GROUP BY 1,2
+    """, (str(year),)).fetchall()
+    if any(not row["verified"] for row in rows):
+        raise ValueError("SL PyG carryover source does not match the frozen close")
+    return rows
+
+
+def _apply_pyg_timing(rows: list[dict], timing: list[dict]) -> list[dict]:
+    # Published annual rows already include timing. Apply once to each raw
+    # month (open or frozen), never to an absent month or the publication.
+    months = {r["order_month_yyyymm"] for r in rows}
+    bridge = [r for r in timing if r["order_month_yyyymm"] in months]
+    return _merge_sl_sales_rows(rows, bridge) if bridge else rows
+
+
 def _published_sl_history(content: bytes, closed: set[str], frozen: list[dict]):
     """Keep the original reporting EUR, rate, source and refunds. Never reprice a close."""
     from io import BytesIO
@@ -439,14 +468,16 @@ def collect_pyg_sl_data(*, year: int, database_url: str | None, published: bytes
         # cannot distinguish Shopify Rever transactions from legacy Rever.
         closed = set()
         history, refunds = (), ()
+        timing = _sl_pyg_timing(conn, year)
         if published is not None:
             closed = {p for p in month_keys(year) if is_sales_period_closed(p)}
             captured = frozen_periods(conn, company_code=COMPANY_CODE, year=year) & closed
             frozen = _frozen_sl_sales_rows(conn=conn, periods=captured)
             if captured - {r["order_month_yyyymm"] for r in frozen}:
                 raise ValueError("Empty SL close; cannot verify publication")
-            history, refunds = _published_sl_history(published, closed, frozen)
+            history, refunds = _published_sl_history(published, closed, _apply_pyg_timing(frozen, timing))
         sales = _collect_sl_shopify_sales_rows(conn=conn, year=year, skip_periods=closed)
+        sales = _apply_pyg_timing(sales, timing)
         docs = conn.execute(
             """
             SELECT period_yyyymm, supplier_code, billed_company_name, division_invoice, document_type, currency_code, net_amount AS amount_net, invoice_number, drive_url, billing_period_end, invoice_date, parser_name
@@ -580,7 +611,11 @@ def collect_pyg_sl_data(*, year: int, database_url: str | None, published: bytes
             continue
         if shipping_country_code in {"GB", "US"}:
             continue
-        shopify_rows.append(StageRow(yyyymm, COMPANY_CODE, _normalize_shopify_market(shipping_country_code), shipping_country_code or "XX", amount_net, currency, "finance.informe_vat_gestorias_detalle"))
+        source = "finance.informe_vat_gestorias_detalle"
+        if any(t["order_month_yyyymm"] == yyyymm and t["shipping_country_code"] == shipping_country_code
+               for t in timing):
+            source += " + finance.sl_pyg_sales_carryovers"
+        shopify_rows.append(StageRow(yyyymm, COMPANY_CODE, _normalize_shopify_market(shipping_country_code), shipping_country_code or "XX", amount_net, currency, source))
     for row in _filter_periodified_documents(docs):
         supplier_code = str(row["supplier_code"])
         amount_net = _decimal(row["amount_net"])

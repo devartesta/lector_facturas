@@ -58,3 +58,22 @@ def test_pyg_replacement_keeps_id_and_refuses_concurrent_changes():
         _publish_pyg_revision(client, "folder", "name", ("same", before), after)
     assert client.update_workbook.call_count == 1
     client.trash_file.assert_not_called()
+
+
+def test_pyg_carry_restores_published_month_once_even_after_target_freezes():
+    from decimal import Decimal
+    from lector_facturas.pyg_sl_workbook import _apply_pyg_timing
+
+    def sale(period, amount):
+        return dict(order_month_yyyymm=period, shipping_country_code="NL",
+                    payment_currency="EUR", amount_net=Decimal(amount))
+
+    rows = [sale("202611", "42.31"), sale("202612", "-12.69")]
+    timing = [sale("202611", "-15.36"), sale("202612", "15.36")]
+    expected = [sale("202611", "26.95"), sale("202612", "2.67")]
+    assert _apply_pyg_timing(rows, timing) == expected
+    assert _apply_pyg_timing(rows[:1], timing) == expected[:1]
+    assert _apply_pyg_timing(rows[1:], timing) == expected[1:]
+    assert _apply_pyg_timing(rows, timing) == expected
+    assert rows[0]["amount_net"] == Decimal("42.31")
+    assert sum(r["amount_net"] for r in rows) == sum(r["amount_net"] for r in expected)
