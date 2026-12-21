@@ -919,24 +919,36 @@ def create_app() -> FastAPI:
         period_yyyymm: str | None = None,
         settings: AppSettings = Depends(get_settings),
     ) -> SalesReportsRunOut:
-        """Regenerate gestoria + payment_reconciliation for all companies.
-
-        If period_yyyymm is omitted, defaults to the current month.
-        """
-        from datetime import datetime as _dt
-        period = period_yyyymm or _dt.now().strftime("%Y%m")
+        """Keep payment reconciliation independent of the day-2 sales export."""
+        from lector_facturas.period_lock import monthly_sales_due
+        from lector_facturas.pyg_sync import pending_sales_exports
+        now = datetime.now(ZoneInfo("Europe/Madrid"))
+        current = now.strftime("%Y%m")
+        period = period_yyyymm or current
         companies = ["SL", "LTD", "INC"]
         results: list[HourlyStepResult] = []
-        for company in companies:
-            for task, fn in [
-                (f"gestoria/{company}", lambda c=company, p=period: sync_gestoria_to_drive(settings=settings, company_code=c, period_yyyymm=p)),
-                (f"payment_reconciliation/{company}", lambda c=company, p=period: sync_payment_reconciliation_to_drive(settings=settings, company_code=c, period_yyyymm=p)),
-            ]:
+        due = monthly_sales_due(now)
+        if due and period == current:
+            try:
+                pending = pending_sales_exports(due)
+            except Exception as exc:
+                results.append(HourlyStepResult(step=f"gestoria/{due}", status="error", detail=str(exc)))
+                pending = ()
+            for company in pending:
+                step = f"gestoria/{company}/{due}"
                 try:
-                    result = fn()
-                    results.append(HourlyStepResult(step=task, status="ok", detail=result.drive_file_name))
+                    result = sync_gestoria_to_drive(settings=settings, company_code=company, period_yyyymm=due)
+                    results.append(HourlyStepResult(step=step, status="ok", detail=result.drive_file_name))
                 except Exception as exc:
-                    results.append(HourlyStepResult(step=task, status="error", detail=str(exc)))
+                    results.append(HourlyStepResult(step=step, status="error", detail=str(exc)))
+        for company in companies:
+            task = f"payment_reconciliation/{company}"
+            try:
+                result = sync_payment_reconciliation_to_drive(
+                    settings=settings, company_code=company, period_yyyymm=period)
+                results.append(HourlyStepResult(step=task, status="ok", detail=result.drive_file_name))
+            except Exception as exc:
+                results.append(HourlyStepResult(step=task, status="error", detail=str(exc)))
         return SalesReportsRunOut(period_yyyymm=period, results=results)
 
     @app.post("/jobs/pyg/run", response_model=PygRunOut)

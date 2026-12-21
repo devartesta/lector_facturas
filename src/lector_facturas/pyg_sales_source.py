@@ -18,13 +18,13 @@ def enabled(period):
             and not is_sales_period_closed(period))
 
 
-def _live_rows(conn, company, period, *, detail=False):
+def _live_rows(conn, company, period, *, detail=False, deadline=None):
     """All or nothing: reconcile each reference to the same committed ledger.
 
     Neither payment-only records nor Shopify operational events are revenue.
     The November carry and other timing corrections are applied by the caller.
     """
-    if not enabled(period):
+    if deadline is None and not enabled(period):
         return []
     currency = CURRENCIES[company]
     select = """upper(b.country) country,sum(b.net) amount_net,count(*) n,
@@ -61,20 +61,25 @@ def _live_rows(conn, company, period, *, detail=False):
                 JOIN books USING(order_name,currency,gross,tax,net)
                 {metadata}
                 WHERE l.status='ok' AND a.status='ok'
-                  AND a.started_at>=clock_timestamp()-interval '35 minutes'
+                  AND a.started_at>=coalesce(%(deadline)s::timestamptz,clock_timestamp())-interval '35 minutes'
+                  AND (%(deadline)s::timestamptz IS NULL OR
+                       (clock_timestamp()>=%(deadline)s AND a.finished_at<%(deadline)s
+                        AND l.finished_at<%(deadline)s))
                   AND b.period=%(period)s AND b.company=%(company)s AND b.currency=%(currency)s
                   AND NOT EXISTS (SELECT FROM finance.sales_period_freezes
                                   WHERE period_yyyymm=b.period AND company_code=b.company)
                   AND NOT EXISTS (SELECT FROM sales.period_closes
                                   WHERE period=b.period AND company=b.company)
                 {group}
-            """, {'period':period,'company':company,'currency':currency}).fetchall()
+            """, {'period':period,'company':company,'currency':currency,'deadline':deadline}).fetchall()
         if (not rows or sum(r['n'] for r in rows)!=rows[0]['expected']
                 or any(not r['country'] or {'GB':'LTD','US':'INC'}.get(r['country'],'SL')!=company for r in rows)):
             LOG.warning('PyG live %s unavailable or incomplete period=%s',company,period)
             return []
         LOG.info('PyG source=live-books company=%s period=%s orders=%s',company,period,rows[0]['expected'])
         if detail:
+            if len({r['calculation_id'] for r in rows}) != 1:
+                raise ValueError("Mixed accounting calculations")
             for row in rows:
                 row['shipping_country_code'] = row.pop('country')
                 row.pop('expected')

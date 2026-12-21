@@ -805,6 +805,30 @@ class GestoriaSyncResult:
 _GESTORIA_FOLDER_PATH = ["income", "sales", "shopify"]
 
 
+def pending_sales_exports(period: str) -> list[str]:
+    import psycopg
+    with psycopg.connect(_database_url()) as conn:
+        done = {r[0] for r in conn.execute(
+            "SELECT company_code FROM finance.sales_export_receipts WHERE period_yyyymm=%s", (period,))}
+    return [c for c in _COMPANY_ENTITY if c not in done]
+
+
+def _check_closed_export(payload, report):
+    from decimal import Decimal
+    from lector_facturas.sales_month_close import published_sales_detail
+    rows = published_sales_detail(payload, company=report.company_code, period=report.period_yyyymm)
+
+    def signature(detail):
+        return {r["order_name"]: (
+            r["shipping_country_code"], r.get("factory"), r.get("delivered_on"),
+            Decimal(str(r.get("tax_rate") or 0)),
+            *(Decimal(str(r[f"shown_{k}_presentment"])) for k in ("gross", "tax", "net"))
+        ) for r in detail}
+
+    if len(rows) != len(report.detalle_rows) or signature(rows) != signature(report.detalle_rows):
+        raise ValueError("Monthly export does not match the frozen sales detail")
+
+
 def sync_gestoria_to_drive(
     *,
     settings: AppSettings,
@@ -812,158 +836,72 @@ def sync_gestoria_to_drive(
     period_yyyymm: str,
     drive_folder_id: str | None = None,
 ) -> GestoriaSyncResult:
-    """Build the VAT gestoría xlsx and upload to Drive.
+    """Publish a verified frozen report exactly once, only on Madrid day 2."""
+    import psycopg
+    from psycopg.rows import dict_row
+    from lector_facturas.period_lock import get_period_freeze, monthly_sales_due
+    from lector_facturas.sales_month_close import LOCKED_BOOKS_START, preserve_closed_sales_period
+    from lector_facturas.gestoria_workbook import collect_gestoria_data, build_gestoria_workbook
 
-    Default upload path (when drive_folder_id is not supplied):
-      <root> / <entity> / <year> / <yyyymm> / income / sales / vat
-      e.g. ARTESTA - 6. Finances / Artesta Store, S.L / 2026 / 202602 / income / sales / shopify
-
-    File name: shopify_sales_{company_code.lower()}_{period_yyyymm}.xlsx
-    """
-    if not settings.google_oauth_ready:
-        raise RuntimeError("Google OAuth is not configured.")
-    if not settings.drive_root_folder_id and not drive_folder_id:
-        raise RuntimeError("GOOGLE_DRIVE_ROOT_FOLDER_ID is not configured.")
-
-    database_url = _database_url()
-    if not database_url:
+    company = company_code.upper()
+    period = period_yyyymm
+    if company not in _COMPANY_ENTITY or period != monthly_sales_due() or period < LOCKED_BOOKS_START:
+        raise ValueError(f"Only the previous closed month can be published on day 2: {company}/{period}")
+    if not settings.google_oauth_ready or not (settings.drive_root_folder_id or drive_folder_id):
+        raise RuntimeError("Drive is not configured.")
+    url = _database_url()
+    if not url:
         raise RuntimeError("DATABASE_URL is not configured.")
 
-    from lector_facturas.gestoria_workbook import collect_gestoria_data, build_gestoria_workbook
-    from lector_facturas.pyg_sales_source import enabled as live_sales_enabled
-    live_sales = live_sales_enabled(period_yyyymm)
+    preserve_closed_sales_period(database_url=url, company=company, period=period)
+    with psycopg.connect(url, row_factory=dict_row) as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"sales-export:{company}:{period}",))
+        previous = conn.execute("""
+            SELECT company_code,period_yyyymm,drive_folder_id,drive_file_id,drive_file_name,
+                   drive_file_url,n_resumen_rows,n_detalle_rows
+            FROM finance.sales_export_receipts WHERE company_code=%s AND period_yyyymm=%s
+        """, (company, period)).fetchone()
+        if previous:
+            return GestoriaSyncResult(**previous)
+        frozen = get_period_freeze(conn, company_code=company, period_yyyymm=period)
+        if not frozen or frozen["frozen_by"] != "monthly_locked_books":
+            raise ValueError(f"Missing automatic close or protected manual publication: {company}/{period}")
+        report = collect_gestoria_data(database_url=url, company_code=company, period_yyyymm=period)
+        client = GoogleDriveClient(settings.to_drive_config())
+        folder = drive_folder_id or settings.drive_root_folder_id
+        if not drive_folder_id:
+            for part in [_COMPANY_ENTITY[company], period[:4], period, *_GESTORIA_FOLDER_PATH]:
+                folder = str(client.ensure_folder(name=part, parent_id=folder)["id"])
 
-    if not is_sales_period_closed(period_yyyymm):
-        from lector_facturas.sales_month_close import preserve_closed_sales_year
-        preserve_closed_sales_year(database_url=database_url, company=company_code.upper(), year=int(period_yyyymm[:4]))
+        # December already has previews created by the former hourly task.
+        suffix = "_cierre" if period == LOCKED_BOOKS_START else ""
+        name = f"shopify_sales_{company.lower()}_{period}{suffix}.xlsx"
+        existing = client.list_files(parent_id=folder, name=name)
+        if len(existing) > 1:
+            raise ValueError(f"Ambiguous Drive publication: {name}")
+        if existing:
+            # Recover a successful upload whose DB acknowledgement was interrupted.
+            file = existing[0]
+            _check_closed_export(client.download_file_bytes(file_id=str(file["id"])), report)
+        else:
+            content = build_gestoria_workbook(report)
+            _check_closed_export(content, report)
+            if monthly_sales_due() != period:
+                raise ValueError("Day 2 has ended; automatic publication blocked")
+            file = client.upload_file(name=name, parent_id=folder, content=content,
+                mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-    if not live_sales and not _is_sales_period_frozen(database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm):
-        import psycopg
-        from psycopg.rows import dict_row
-        from lector_facturas.inc_sales_accounting import restore_paid_rever_orders
-
-        with psycopg.connect(database_url, row_factory=dict_row) as conn:
-            restore_paid_rever_orders(conn, period_yyyymm, company_code.upper())
-            conn.commit()
-
-    if not live_sales and company_code.upper() == "LTD" and not _is_sales_period_frozen(
-        database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm,
-    ):
-        import psycopg
-        from psycopg.rows import dict_row
-        from lector_facturas.ltd_sales_accounting import refresh_ltd_sales_period
-
-        with psycopg.connect(database_url, row_factory=dict_row) as conn:
-            refresh_ltd_sales_period(conn, period_yyyymm)
-        from lector_facturas.pyg_snapshot_cache import clear_pyg_snapshot_cache
-
-        clear_pyg_snapshot_cache()
-
-    if not live_sales and company_code.upper() == "INC" and not _is_sales_period_frozen(
-        database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm,
-    ):
-        import psycopg
-        from psycopg.rows import dict_row
-        from lector_facturas.inc_sales_accounting import refresh_inc_sales_period
-
-        with psycopg.connect(database_url, row_factory=dict_row) as conn:
-            refresh_inc_sales_period(conn, period_yyyymm)
-            conn.commit()
-        from lector_facturas.pyg_snapshot_cache import clear_pyg_snapshot_cache
-
-        clear_pyg_snapshot_cache()
-
-    if not live_sales and company_code.upper() == "SL" and not _is_sales_period_frozen(
-        database_url=database_url,
-        company_code=company_code,
-        period_yyyymm=period_yyyymm,
-    ):
-        from lector_facturas.sales_period_repair import normalize_sl_sales_period_in_database
-
-        normalize_sl_sales_period_in_database(
-            database_url=database_url,
-            period_yyyymm=period_yyyymm,
-        )
-        from lector_facturas.pyg_snapshot_cache import clear_pyg_snapshot_cache
-
-        clear_pyg_snapshot_cache()
-
-    report = collect_gestoria_data(
-        database_url=database_url,
-        company_code=company_code,
-        period_yyyymm=period_yyyymm,
-    )
-
-    client = GoogleDriveClient(settings.to_drive_config())
-
-    if drive_folder_id:
-        target_folder_id = drive_folder_id
-    else:
-        # Navigate: root → entity → year → yyyymm → income → sales → vat
-        entity_name = _COMPANY_ENTITY.get(company_code.upper())
-        if not entity_name:
-            raise ValueError(
-                f"Unknown company_code '{company_code}'. "
-                f"Expected one of: {list(_COMPANY_ENTITY)}"
-            )
-        year = period_yyyymm[:4]
-        folder_id = settings.drive_root_folder_id
-        for part in [entity_name, year, period_yyyymm] + _GESTORIA_FOLDER_PATH:
-            folder_id = str(client.ensure_folder(name=part, parent_id=folder_id)["id"])
-        target_folder_id = folder_id
-
-    file_name = f"shopify_sales_{company_code.lower()}_{period_yyyymm}.xlsx"
-    existing  = client.list_files(parent_id=target_folder_id, name=file_name)
-    if existing and _is_sales_period_frozen(
-        database_url=database_url,
-        company_code=company_code,
-        period_yyyymm=period_yyyymm,
-    ):
-        current = existing[0]
-        return GestoriaSyncResult(
-            company_code=company_code,
-            period_yyyymm=period_yyyymm,
-            drive_folder_id=target_folder_id,
-            drive_file_id=str(current["id"]),
-            drive_file_name=str(current["name"]),
-            drive_file_url=str(current.get("webViewLink", "")),
-            n_resumen_rows=len(report.resumen_rows),
-            n_detalle_rows=len(report.detalle_rows),
-        )
-
-    content = build_gestoria_workbook(report)
-
-    if existing and (
-        is_file_read_only(existing[0]) or _audited_sales_report_unchanged(
-            client.download_file_bytes(file_id=str(existing[0]["id"])), content
-        )
-    ):
-        current = existing[0]
-        return GestoriaSyncResult(
-            company_code=company_code,
-            period_yyyymm=period_yyyymm,
-            drive_folder_id=target_folder_id,
-            drive_file_id=str(current["id"]),
-            drive_file_name=str(current["name"]),
-            drive_file_url=str(current.get("webViewLink", "")),
-            n_resumen_rows=len(report.resumen_rows),
-            n_detalle_rows=len(report.detalle_rows),
-        )
-
-    created = _publish_open_report(
-        client, database_url, company_code, period_yyyymm, target_folder_id, file_name, existing, content
-    )
-
-    return GestoriaSyncResult(
-        company_code=company_code,
-        period_yyyymm=period_yyyymm,
-        drive_folder_id=target_folder_id,
-        drive_file_id=str(created["id"]),
-        drive_file_name=str(created["name"]),
-        drive_file_url=str(created.get("webViewLink", "")),
-        n_resumen_rows=len(report.resumen_rows),
-        n_detalle_rows=len(report.detalle_rows),
-    )
+        result = GestoriaSyncResult(company, period, folder, str(file["id"]), name,
+                                    str(file.get("webViewLink", "")),
+                                    len(report.resumen_rows), len(report.detalle_rows))
+        conn.execute("""
+            INSERT INTO finance.sales_export_receipts
+                (company_code,period_yyyymm,source_hash,drive_folder_id,drive_file_id,drive_file_name,
+                 drive_file_url,n_resumen_rows,n_detalle_rows)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """, (company, period, frozen["source_hash"], folder, result.drive_file_id, name,
+              result.drive_file_url, result.n_resumen_rows, result.n_detalle_rows))
+        return result
 
 
 def _normalize_sl_sales_year(*, database_url: str, year: int) -> None:

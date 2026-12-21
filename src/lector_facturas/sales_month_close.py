@@ -15,7 +15,9 @@ from psycopg.types.json import Jsonb
 from openpyxl import load_workbook
 
 from lector_facturas.google_drive import GoogleDriveClient
-from lector_facturas.period_lock import get_period_freeze, is_sales_period_closed, _jsonable
+from lector_facturas.period_lock import (
+    get_period_freeze, is_sales_period_closed, monthly_sales_due, sales_deadline, _jsonable,
+)
 from lector_facturas.settings import load_settings
 
 
@@ -27,6 +29,7 @@ COMPANIES = {
 # Adopt the new automatic closing policy from the close under review. Older
 # published freezes stay authoritative; do not reinterpret historical reports.
 MONTHLY_CLOSE_START_PERIOD = "202611"
+LOCKED_BOOKS_START = "202612"
 
 
 def accounting_history_sql(company: str, *, snapshots_only: bool = False) -> str:
@@ -119,11 +122,49 @@ def published_sales_detail(payload: bytes, *, company: str, period: str) -> list
         workbook.close()
 
 
+def _capture_locked_books(conn, company: str, period: str) -> None:
+    """Copy the last pre-deadline ledger; PostgreSQL already prohibits period writes."""
+    from lector_facturas.gestoria_workbook import _report_fees, _sl_carryovers
+    from lector_facturas.pyg_sales_source import _live_rows
+    from lector_facturas.sales_dispatch import enrich_dispatch
+
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"sales-month-close:{company}:{period}",))
+    if get_period_freeze(conn, company_code=company, period_yyyymm=period):
+        return
+    if monthly_sales_due() != period or period < LOCKED_BOOKS_START:
+        raise ValueError(f"No automatic capture outside the closing day: {company}/{period}")
+    rows = _live_rows(conn, company, period, detail=True, deadline=sales_deadline(period))
+    if not rows:
+        raise ValueError(f"No complete verified pre-close ledger for {company}/{period}")
+    carryovers = ()
+    if company == "SL":
+        enrich_dispatch(conn, rows, live=True)
+        carryovers = _sl_carryovers(conn, period)
+    fees, monthly_fee = _report_fees(conn, company, period, rows)
+    totals = dict(orders=len(rows), currency=COMPANIES[company][1],
+                  calculation_id=rows[0]["calculation_id"], fees_by_order=fees,
+                  monthly_total_fee=monthly_fee, carryovers=list(carryovers))
+    for label in ("gross", "tax", "net"):
+        totals[f"{label}_{totals['currency'].lower()}"] = str(sum(
+            r[f"shown_{label}_presentment"] for r in rows))
+    detail = _jsonable(rows)
+    canonical = json.dumps(detail, sort_keys=True, separators=(",", ":"))
+    conn.execute(
+        "INSERT INTO finance.sales_period_freezes "
+        "(company_code,period_yyyymm,frozen_by,source_hash,detail_rows,totals) "
+        "VALUES (%s,%s,'monthly_locked_books',%s,%s,%s)",
+        (company, period, sha256(canonical.encode()).hexdigest(), Jsonb(detail), Jsonb(_jsonable(totals))),
+    )
+
+
 def preserve_closed_sales_period(*, database_url: str, company: str, period: str, settings=None) -> None:
     if not is_sales_period_closed(period):
         return
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         if get_period_freeze(conn, company_code=company, period_yyyymm=period):
+            return
+        if period >= LOCKED_BOOKS_START and period == monthly_sales_due():
+            _capture_locked_books(conn, company, period)
             return
     settings = settings or load_settings()
     client = GoogleDriveClient(settings.to_drive_config())
@@ -133,7 +174,9 @@ def preserve_closed_sales_period(*, database_url: str, company: str, period: str
         if len(folders) != 1:
             raise ValueError(f"Closed sales {company}/{period}: missing or ambiguous Drive folder {part}")
         parent = str(folders[0]["id"])
-    files = client.list_files(parent_id=parent, name=f"shopify_sales_{company.lower()}_{period}.xlsx")
+    # December's old hourly file is a partial preview, never a valid close.
+    suffix = "_cierre" if period == LOCKED_BOOKS_START else ""
+    files = client.list_files(parent_id=parent, name=f"shopify_sales_{company.lower()}_{period}{suffix}.xlsx")
     if len(files) != 1:
         raise ValueError(f"Closed sales {company}/{period}: one published Excel is required; recalculation is forbidden")
     file_id = str(files[0]["id"])

@@ -382,7 +382,8 @@ Body (JSON): `{ "year": 2026, "file_name": "pyg_sl_2026.xlsx", "drive_folder_id"
 
 **Body común (JSON):** `{ "company_code": "SL", "period_yyyymm": "202603" }`
 
-**`/supply/gestoria/sync`** genera el informe de ventas para la gestoría con dos pestañas:
+**`/supply/gestoria/sync`** publica únicamente el día 2 (Madrid), para el mes anterior cerrado.
+No actualiza provisionales. Véase [cierre mensual](docs/sales-month-close.md). Tiene dos pestañas:
 - **Summary** — ventas agregadas por país × tipo IVA, con subtotales y grand total. Para INC incluye columna *Shopify fee* por estado y total que cuadra con `payment_fee_monthly_summary` (misma fuente que el P&G).
 - **Detail** — un pedido por fila con importes, tasas IVA, discrepancias y flags. Para INC incluye columna *Shopify fee* por pedido.
 

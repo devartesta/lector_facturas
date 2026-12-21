@@ -256,8 +256,8 @@ def _build_summary_from_detail(rows: list[dict[str, Any]]) -> list[dict[str, Any
     for row in rows:
         key = (
             row.get("shipping_country_code") or "XX",
-            row.get("standard_rate") or Decimal("0"),
-            row.get("tax_rate") or Decimal("0"),
+            _dec(row.get("standard_rate")),
+            _dec(row.get("tax_rate")),
             row.get("shipping_state_code") if row.get("shipping_country_code")=="US" else None,
         )
         item = grouped[key]
@@ -284,6 +284,44 @@ def _build_summary_from_detail(rows: list[dict[str, Any]]) -> list[dict[str, Any
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+def _report_fees(conn, company_code, period_yyyymm, detalle_rows):
+    fees_by_order: dict[str, Decimal] = {}
+    monthly_total_fee: Decimal = Decimal("0")
+    if company_code.upper() == "INC" and detalle_rows:
+        order_names = [r["order_name"] for r in detalle_rows if r.get("order_name")]
+        if order_names:
+            fee_rows = conn.execute(
+                """
+                SELECT order_name, SUM(fee) AS total_fee
+                FROM invoices.shopify_payout_transactions
+                WHERE company_code = %s
+                  AND type         = 'charge'
+                  AND order_name   = ANY(%s)
+                GROUP BY order_name
+                """,
+                (company_code.upper(), order_names),
+            ).fetchall()
+            fees_by_order = {
+                r["order_name"]: _dec(r["total_fee"])
+                for r in fee_rows
+                if r.get("order_name")
+            }
+
+        # Monthly total from payment_fee_monthly_summary — same source as PYG INC
+        fee_summary = conn.execute(
+            """
+            SELECT COALESCE(SUM(total_cost_amount), 0) AS total
+            FROM invoices.payment_fee_monthly_summary
+            WHERE company_code = %s
+              AND period_yyyymm = %s
+            """,
+            (company_code.upper(), period_yyyymm),
+        ).fetchone()
+        if fee_summary:
+            monthly_total_fee = _dec(fee_summary["total"])
+    return fees_by_order, monthly_total_fee
+
 
 def collect_gestoria_data(
     *,
@@ -430,40 +468,14 @@ def collect_gestoria_data(
             enrich_dispatch(conn, detalle_rows, live=accounting_detail is not None)
             carryovers = _sl_carryovers(conn,period_yyyymm)
 
-        fees_by_order: dict[str, Decimal] = {}
-        monthly_total_fee: Decimal = Decimal("0")
-        if region == "US" and detalle_rows:
-            order_names = [r["order_name"] for r in detalle_rows if r.get("order_name")]
-            if order_names:
-                fee_rows = conn.execute(
-                    """
-                    SELECT order_name, SUM(fee) AS total_fee
-                    FROM invoices.shopify_payout_transactions
-                    WHERE company_code = %s
-                      AND type         = 'charge'
-                      AND order_name   = ANY(%s)
-                    GROUP BY order_name
-                    """,
-                    (company_code.upper(), order_names),
-                ).fetchall()
-                fees_by_order = {
-                    r["order_name"]: _dec(r["total_fee"])
-                    for r in fee_rows
-                    if r.get("order_name")
-                }
-
-            # Monthly total from payment_fee_monthly_summary — same source as PYG INC
-            fee_summary = conn.execute(
-                """
-                SELECT COALESCE(SUM(total_cost_amount), 0) AS total
-                FROM invoices.payment_fee_monthly_summary
-                WHERE company_code = %s
-                  AND period_yyyymm = %s
-                """,
-                (company_code.upper(), period_yyyymm),
-            ).fetchone()
-            if fee_summary:
-                monthly_total_fee = _dec(fee_summary["total"])
+        if frozen and frozen["frozen_by"] == "monthly_locked_books":
+            totals = frozen["totals"]
+            accounting_source = f"artesta-sales · PyG #{totals['calculation_id']} · Cierre"
+            carryovers = tuple(dict(m, amount_net=_dec(m["amount_net"])) for m in totals["carryovers"])
+            fees_by_order = {k: _dec(v) for k, v in totals["fees_by_order"].items()}
+            monthly_total_fee = _dec(totals["monthly_total_fee"])
+        else:
+            fees_by_order, monthly_total_fee = _report_fees(conn, company_code, period_yyyymm, detalle_rows)
 
     return GestoriaReportData(
         period_yyyymm=period_yyyymm,

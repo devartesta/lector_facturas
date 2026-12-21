@@ -29,18 +29,35 @@ LOCK_TABLE = "finance.sales_period_freezes"
 SCHEMA_LOCK_NAME = "finance.sales_period_freezes.schema"
 
 
-def is_sales_period_closed(period: str, *, now: datetime | None = None) -> bool:
-    """Sales close after day 1 of the following month, in Europe/Madrid."""
+def sales_deadline(period: str) -> datetime:
     if len(period) != 6 or not period.isdigit():
         raise ValueError("period must be YYYYMM")
     year, month = int(period[:4]), int(period[4:])
     date(year, month, 1)  # Validate the actual calendar month.
     madrid = ZoneInfo("Europe/Madrid")
-    next_month = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=madrid)
+    return datetime(year + (month == 12), month % 12 + 1, 2, tzinfo=madrid)
+
+
+def is_sales_period_closed(period: str, *, now: datetime | None = None) -> bool:
+    """Sales close after day 1 of the following month, in Europe/Madrid."""
+    deadline = sales_deadline(period)
+    madrid = deadline.tzinfo
     current = now or datetime.now(madrid)
     if current.tzinfo is None:
         raise ValueError("now must include a timezone")
-    return current >= next_month + timedelta(days=1)
+    return current >= deadline
+
+
+def monthly_sales_due(now: datetime | None = None) -> str | None:
+    """Only day 2 in Madrid; the report always belongs to the previous month."""
+    madrid = ZoneInfo("Europe/Madrid")
+    current = now or datetime.now(madrid)
+    if current.tzinfo is None:
+        raise ValueError("now must include a timezone")
+    today = current.astimezone(madrid).date()
+    if today.day != 2:
+        return None
+    return (today - timedelta(days=2)).strftime("%Y%m")
 
 
 def assert_sales_period_open(period: str, *, now: datetime | None = None) -> None:

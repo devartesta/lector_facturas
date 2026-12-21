@@ -6,7 +6,7 @@ Steps (in order):
   3. invoice-processing
   4. stock-detail/Proco
   5. stock-detail/TGI
-  6. sales-reports
+  6. sales-reports (payments; sales export only once on day 2, enforced by API)
   7. payment-fee-detail
   8. pyg
 
@@ -202,8 +202,7 @@ def main() -> None:
         if now.day == 1:
             steps.append((f"sales-reports [{prev_yyyymm}]", f"{api_base}/jobs/sales-reports/run?period_yyyymm={prev_yyyymm}", None))
 
-    # Sales reports can repair monthly sales in the database. Publish the PYG
-    # only after every period has been refreshed, including the previous month.
+    # The API gates the monthly sales export independently from the PyG.
     steps.append(("pyg", f"{api_base}/jobs/pyg/run", None))
 
     started_at = datetime.now(tz=TIMEZONE)

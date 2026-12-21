@@ -31,7 +31,23 @@ se estaba revisando al establecer la norma. No reinterpreta ni sustituye los
 cierres históricos anteriores. El veto a recalcular fuera de plazo se aplica
 a cualquier mes cerrado, incluidos los anteriores.
 
-El Excel mensual ya publicado es la referencia. Un cierre ausente en
+Desde diciembre de 2026 la publicación de ventas se ejecuta una vez por sociedad
+el día 2 (Madrid). El orquestador horario sigue llamando a sales-reports para
+conciliar pagos. Solo el día 2, en la llamada del mes corriente, se consultan
+las sociedades pendientes para el mes anterior. Instalar antes de desplegar
+`scripts/sales_export_receipts.sql`. El PyG mantiene su frecuencia habitual.
+
+Al llegar al cierre, los libros de artesta-sales quedan bloqueados por fecha.
+La primera lectura del día 2 guarda en finance.sales_period_freezes el último
+cálculo validado de los 35 minutos anteriores al corte, con logística de SL,
+traslados y comisiones de INC. Sin detalle íntegro no se publica. No se
+recalculan ventas. El Excel se lee de ese cierre y se contrasta antes de
+subirlo. Un bloqueo por sociedad y mes y finance.sales_export_receipts evitan
+duplicados. Solo se reintentan pendientes ese mismo día. No se sustituyen
+archivos existentes. En diciembre de 2026 se usa el sufijo _cierre.xlsx para
+distinguirlo de los provisionales. Desde enero se usa el nombre habitual.
+
+Para recuperar el histórico, el Excel definitivo publicado es la referencia. Un cierre ausente en
 `finance.sales_period_freezes` se conserva leyendo ese archivo original en
 Finance, verificando Summary contra Detail y guardando sus importes y hash.
 No se consulta Shopify para rehacer importes, no se redondea de nuevo el neto

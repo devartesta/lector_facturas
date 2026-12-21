@@ -8,13 +8,15 @@ every day at a configurable time:
   POST /supply/gestoria/sync               → shopify_sales_{company}_{yyyymm}.xlsx
   POST /supply/payment-reconciliation/sync → payment_reconciliation_{company}_{yyyymm}.xlsx
 
-Both reports are built for the current month.  During the first CLOSE_DAY
+Sales are published only on Madrid day 2 for the closed previous month.
+The daily schedule below applies only to payment reconciliation.
+During the first CLOSE_DAY
 days of a new month (default 2) the previous month is also regenerated so
 that late-arriving data and payment settlements are captured.  After
 CLOSE_DAY the previous month is considered closed and only the current
 month is updated.
 
-Example timeline (CLOSE_DAY=2)
+Payment reconciliation timeline (CLOSE_DAY=2)
 --------------------------------
   Apr 01 → regenerates Mar + Apr
   Apr 02 → regenerates Mar + Apr   (last regeneration of March)
@@ -139,9 +141,13 @@ def run_reports(
     months: list[str],
 ) -> bool:
     ok = True
+    from lector_facturas.period_lock import monthly_sales_due
+    due = monthly_sales_due()
     for company in companies:
         for period in months:
             for path, label in ENDPOINTS:
+                if label == "gestoria" and period != due:
+                    continue
                 tag = f"[11] {label} {company}/{period}"
                 try:
                     print(f"{tag} → calling {path} ...", flush=True)
