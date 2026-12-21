@@ -3,20 +3,21 @@
 ## Conexión del PyG con artesta-sales (periodos abiertos)
 
 En lector-facturas-api, PYG_ARTESTA_SALES=1 activa la lectura de
-sales.pyg_book_balances. El servicio sales-api lo prepara cada 15 minutos
-con SALES_PYG_INPUT=1, usando los pedidos del mismo catálogo de cierre y
+sales.pyg_book_balances. El proceso de artesta-sales lo prepara
+con SALES_PYG_INPUT=1, usando los pedidos del mismo cálculo contable y
 las reglas contables del motor, no los importes operativos de Shopify.
 No requiere exponer la API privada de pedidos. El PyG mantiene sus FX
 habituales y aplica el traslado aprobado de SL solo después de seleccionar
 los importes nativos. No alimentar el informe con paid ni con daily_sales.
 
-El lector mantiene el origen anterior en paralelo: verifica periodo abierto,
-última ejecución correcta de menos de 35 minutos y coincidencia de todas las
-referencias, país, divisa, bruto, impuesto y neto. Para INC y LTD también
-comprueba el total previo; si LTD solo ofrece agregado contrasta el desglose
-con el bruto, impuesto y neto del mes. Cualquier diferencia o indisponibilidad
-mantiene la fuente anterior para esa sociedad y mes. Buscar en los logs
-«PyG source=legacy» para identificar los casos. Un aviso no autoriza cambios.
+Se verifica periodo abierto, cálculo correcto de menos de 35 minutos,
+país de la sociedad y coincidencia de todas las referencias, divisa, bruto,
+impuesto y neto con sales.book_balances. Si no está disponible, el PyG
+conserva la vía anterior. El Excel mensual necesita además los datos de
+sales.pyg_order_metadata del mismo cálculo: si está incompleto se bloquea
+la publicación. Se respeta el detalle contable específico de LTD cuando existe.
+En SL, GRAND TOTAL cuadra con Detail. Si hay traslados aprobados, se muestran
+aparte en Summary por pedido hasta Shopify · Neto PyG, sin duplicar el IVA.
 
 Para revertir la lectura basta desactivar PYG_ARTESTA_SALES y reiniciar
 el servicio. Conservar ambas vías al menos siete días y hasta validar un
@@ -159,7 +160,9 @@ No se genera un asiento de gasto ni se reescriben los informes cerrados.
   los pedidos mixtos cuentan en cada fábrica, pero una sola vez en el total.
   El reparto usa el valor de los artículos tras descuentos, con el residuo
   de céntimos en la mayor participación. Sin base de reparto no se inventan
-  ponderaciones. Las fechas son de Madrid: se muestra la última entrega si
-  todos los envíos están completos y no hay retorno; si no, queda vacía.
+  ponderaciones. Fecha de recepción es la primera entrega confirmada del
+  pedido en horario de Madrid, aunque queden otros paquetes por entregar.
+  Se contrasta sales.live_order_deliveries con GLS/UPS. Sin confirmación
+  la fecha queda vacía; no se utiliza la fecha de envío.
   Los datos logísticos se conservan tal como se publicaron. No se completan
   fechas después del cierre, tampoco cuando llega un tracking más reciente.

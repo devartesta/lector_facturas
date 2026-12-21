@@ -141,6 +141,25 @@ class GestoriaReportData:
     fees_by_order: dict[str, Decimal]   # order_name → Shopify payout fee (INC only, else {})
     monthly_total_fee: Decimal          # SUM(total_cost_amount) from payment_fee_monthly_summary (INC only, else 0)
     accounting_source: str = ""
+    carryovers: tuple[dict, ...] = ()
+
+
+def _sl_carryovers(conn, period):
+    """Net recognition only. Never feed an earlier sale or its VAT into Detail."""
+    from lector_facturas.pyg_sl_workbook import _sl_pyg_timing
+    timing = [r for r in _sl_pyg_timing(conn,int(period[:4])) if r['order_month_yyyymm']==period]
+    if not timing:
+        return ()
+    rows = conn.execute("""
+        SELECT order_name,shipping_country_code,source_period,booking_period,
+               CASE WHEN booking_period=%(period)s THEN net_eur ELSE -net_eur END amount_net
+        FROM finance.sl_pyg_sales_carryovers
+        WHERE booking_period=%(period)s OR source_period=%(period)s
+        ORDER BY source_period,order_name
+    """,{"period":period}).fetchall()
+    if sum(r['amount_net'] for r in rows)!=sum(r['amount_net'] for r in timing):
+        raise ValueError("SL monthly recognition differs from PyG")
+    return tuple(rows)
 
 
 def _validate_refund_tax_sync(
@@ -239,9 +258,11 @@ def _build_summary_from_detail(rows: list[dict[str, Any]]) -> list[dict[str, Any
             row.get("shipping_country_code") or "XX",
             row.get("standard_rate") or Decimal("0"),
             row.get("tax_rate") or Decimal("0"),
+            row.get("shipping_state_code") if row.get("shipping_country_code")=="US" else None,
         )
         item = grouped[key]
         item["country"] = key[0]
+        item["shipping_state_code"] = key[3]
         item["tax_rate_teorical"] = key[1]
         item["tax_rate_shopify"] = key[2]
         item["num_orders"] += 1
@@ -289,17 +310,20 @@ def collect_gestoria_data(
     resumen_table = f"finance.informe_vat_gestorias_resumen_{period_yyyymm}"
     detalle_table = f"finance.informe_vat_gestorias_detalle_{period_yyyymm}"
     accounting_source = ""
+    carryovers = ()
     from lector_facturas.sales_month_close import preserve_closed_sales_period
     preserve_closed_sales_period(database_url=database_url, company=company_code.upper(), period=period_yyyymm)
 
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         frozen = get_period_freeze(
             conn,
             company_code=company_code.upper(),
             period_yyyymm=period_yyyymm,
         )
-        accounting_detail = None
-        if company_code.upper() == "LTD" and not frozen:
+        from lector_facturas.pyg_sales_source import live_report_detail
+        accounting_detail = None if frozen else live_report_detail(conn,company_code.upper(),period_yyyymm)
+        if company_code.upper() == "LTD" and not frozen and accounting_detail is None:
             from lector_facturas.ltd_sales_accounting import collect_ltd_accounting_detail
 
             accounting_detail = collect_ltd_accounting_detail(conn, period=period_yyyymm)
@@ -311,7 +335,10 @@ def collect_gestoria_data(
         elif accounting_detail is not None:
             detalle_rows = accounting_detail
             resumen_rows = _build_summary_from_detail(detalle_rows)
-            accounting_source = "finance.pyg_ltd_sales_detail (same accounting basis as PYG)"
+            if accounting_detail and "calculation_id" in accounting_detail[0]:
+                accounting_source = f"artesta-sales · PyG #{accounting_detail[0]['calculation_id']}"
+            else:
+                accounting_source = "finance.pyg_ltd_sales_detail (same accounting basis as PYG)"
         else:
             # SL rows are normalized from the underlying Shopify JSON below.
             # The source partition can temporarily contain presentment-currency
@@ -400,7 +427,8 @@ def collect_gestoria_data(
 
         if company_code.upper() == "SL" and not frozen:
             from lector_facturas.sales_dispatch import enrich_dispatch
-            enrich_dispatch(conn, detalle_rows)
+            enrich_dispatch(conn, detalle_rows, live=accounting_detail is not None)
+            carryovers = _sl_carryovers(conn,period_yyyymm)
 
         fees_by_order: dict[str, Decimal] = {}
         monthly_total_fee: Decimal = Decimal("0")
@@ -447,6 +475,7 @@ def collect_gestoria_data(
         fees_by_order=fees_by_order,
         monthly_total_fee=monthly_total_fee,
         accounting_source=accounting_source,
+        carryovers=carryovers,
     )
 
 
@@ -759,6 +788,23 @@ def _add_summary_sheet(wb: Workbook, data: GestoriaReportData, month_label: str)
               font=WHITE_BOLD, fill=HEADER_FILL, align=RIGHT, fmt=MONEY_FMT)
     _cell(row, COL_STATUS, None, font=WHITE_BOLD, fill=HEADER_FILL, align=CENTER)
 
+    if data.company_code == "SL" and data.carryovers:
+        row += 2
+        ws.merge_cells(f"A{row}:I{row}")
+        _cell(row,1,"Imputación al PyG · Solo neto. No modifica las ventas ni el IVA del mes.",
+              font=WHITE_BOLD,fill=SECTION_FILL)
+        for move in data.carryovers:
+            row += 1
+            ws.merge_cells(f"A{row}:G{row}")
+            _cell(row,1,f"{move['order_name']} · {move['shipping_country_code']} · "
+                  f"{move['source_period']} → {move['booking_period']}",font=NORMAL)
+            _cell(row,8,float(move['amount_net']),font=NORMAL,align=RIGHT,fmt=MONEY_FMT)
+        row += 1
+        ws.merge_cells(f"A{row}:G{row}")
+        _cell(row,1,"Shopify · Neto PyG (EUR)",font=WHITE_BOLD,fill=HEADER_FILL)
+        _cell(row,8,float(grand_net+sum(m['amount_net'] for m in data.carryovers)),
+              font=WHITE_BOLD,fill=HEADER_FILL,align=RIGHT,fmt=MONEY_FMT)
+
     if data.company_code == "SL" and any("factory" in r for r in data.detalle_rows):
         from lector_facturas.sales_dispatch import factory_totals
 
@@ -896,7 +942,7 @@ def _add_detail_sheet(wb: Workbook, data: GestoriaReportData, month_label: str) 
         "Rever",
     ]
     if dispatch:
-        col_headers += ["Fábrica", "Fecha de entrega", "Fecha de cancelación", "Cancelación", "Valor de artículos por fábrica (pedidos mixtos)"]
+        col_headers += ["Fábrica", "Fecha de recepción", "Fecha de cancelación", "Cancelación", "Valor de artículos por fábrica (pedidos mixtos)"]
     if has_accounting_notes:
         col_headers.append("Accounting note")
     for col, hdr in enumerate(col_headers, 1):

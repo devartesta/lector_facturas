@@ -154,7 +154,7 @@ def collect_pyg_inc_data(*, year: int, database_url: str | None) -> PygIncDataBu
         from lector_facturas.inc_sales_accounting import collect_inc_sales_totals
 
         from lector_facturas.pyg_sales_source import native_totals
-        sales = native_totals(conn, "INC", collect_inc_sales_totals(conn, year))
+        sales = native_totals(conn, "INC", collect_inc_sales_totals(conn, year), year=year)
         docs = conn.execute(
             """
             SELECT

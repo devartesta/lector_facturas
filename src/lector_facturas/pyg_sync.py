@@ -830,12 +830,14 @@ def sync_gestoria_to_drive(
         raise RuntimeError("DATABASE_URL is not configured.")
 
     from lector_facturas.gestoria_workbook import collect_gestoria_data, build_gestoria_workbook
+    from lector_facturas.pyg_sales_source import enabled as live_sales_enabled
+    live_sales = live_sales_enabled(period_yyyymm)
 
     if not is_sales_period_closed(period_yyyymm):
         from lector_facturas.sales_month_close import preserve_closed_sales_year
         preserve_closed_sales_year(database_url=database_url, company=company_code.upper(), year=int(period_yyyymm[:4]))
 
-    if not _is_sales_period_frozen(database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm):
+    if not live_sales and not _is_sales_period_frozen(database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm):
         import psycopg
         from psycopg.rows import dict_row
         from lector_facturas.inc_sales_accounting import restore_paid_rever_orders
@@ -844,7 +846,7 @@ def sync_gestoria_to_drive(
             restore_paid_rever_orders(conn, period_yyyymm, company_code.upper())
             conn.commit()
 
-    if company_code.upper() == "LTD" and not _is_sales_period_frozen(
+    if not live_sales and company_code.upper() == "LTD" and not _is_sales_period_frozen(
         database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm,
     ):
         import psycopg
@@ -857,7 +859,7 @@ def sync_gestoria_to_drive(
 
         clear_pyg_snapshot_cache()
 
-    if company_code.upper() == "INC" and not _is_sales_period_frozen(
+    if not live_sales and company_code.upper() == "INC" and not _is_sales_period_frozen(
         database_url=database_url, company_code=company_code, period_yyyymm=period_yyyymm,
     ):
         import psycopg
@@ -871,7 +873,7 @@ def sync_gestoria_to_drive(
 
         clear_pyg_snapshot_cache()
 
-    if company_code.upper() == "SL" and not _is_sales_period_frozen(
+    if not live_sales and company_code.upper() == "SL" and not _is_sales_period_frozen(
         database_url=database_url,
         company_code=company_code,
         period_yyyymm=period_yyyymm,

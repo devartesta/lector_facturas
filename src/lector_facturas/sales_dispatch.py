@@ -46,27 +46,23 @@ WITH orders AS MATERIALIZED (
     SELECT name, jsonb_object_agg(label,coalesce(weight,0)::text ORDER BY label) AS weights
     FROM weights GROUP BY name
 ), packages AS (
-    SELECT o.name, f->>'id' AS fid, jsonb_array_length(f->'tracking_numbers') AS expected,
-           count(DISTINCT t.lookup_code) AS tracked,
-           bool_and(coalesce(l.status_category IN ('delivered','picked_up')
-             AND coalesce(l.delivered_at,l.delivered_status_at) IS NOT NULL
-             AND l.returned_at IS NULL AND NOT EXISTS (
-                 SELECT FROM gls_tracking.tracking_events e
-                 WHERE e.target_id=t.id AND e.status_category IN ('returned','returning')
-             ),false)) AS complete,
-           max(coalesce(l.delivered_at,l.delivered_status_at)) AS last_delivery
+    SELECT o.name, coalesce(l.delivered_at,l.delivered_status_at) AS delivered_at
     FROM orders o CROSS JOIN LATERAL jsonb_array_elements(o.doc->'fulfillments') f
-    LEFT JOIN gls_tracking.tracking_targets t ON t.shopify_order_id='gid://shopify/Order/'||o.order_id
+    JOIN gls_tracking.tracking_targets t ON t.shopify_order_id='gid://shopify/Order/'||o.order_id
         AND t.shopify_fulfillment_id='gid://shopify/Fulfillment/'||(f->>'id')
         AND t.is_active AND t.carrier IN ('GLS','UPS')
         AND (t.carrier='GLS' OR (f->'tracking_numbers') ? t.lookup_code)
-    LEFT JOIN gls_tracking.tracking_latest l ON l.target_id=t.id
-    WHERE f->>'status'='success' AND o.doc->>'fulfillment_status'='fulfilled'
-    GROUP BY 1,2,3
+    JOIN gls_tracking.tracking_latest l ON l.target_id=t.id
+    WHERE f->>'status'='success' AND o.doc->>'cancelled_at' IS NULL
+      AND jsonb_array_length(f->'tracking_numbers')>0
+      AND l.status_category IN ('delivered','picked_up') AND l.returned_at IS NULL
+      AND coalesce(l.delivered_at,l.delivered_status_at)
+          BETWEEN (o.doc->>'created_at')::timestamptz AND now()
+      AND NOT EXISTS (SELECT FROM gls_tracking.tracking_events e
+                      WHERE e.target_id=t.id AND e.status_category IN ('returned','returning'))
 ), delivered AS (
-    SELECT name, (max(last_delivery) AT TIME ZONE 'Europe/Madrid')::date AS delivered_on
+    SELECT name, (min(delivered_at) AT TIME ZONE 'Europe/Madrid')::date AS delivered_on
     FROM packages GROUP BY name
-    HAVING bool_and(coalesce(complete AND expected>0 AND tracked=expected,false))
 )
 SELECT name, weights, delivered_on,
        (nullif(doc->>'cancelled_at','')::timestamptz AT TIME ZONE 'Europe/Madrid')::date AS cancelled_on
@@ -74,10 +70,47 @@ FROM orders LEFT JOIN factories USING(name) LEFT JOIN delivered USING(name)
 """
 
 
-def enrich_dispatch(conn, rows):
+LIVE_DISPATCH_SQL = """
+WITH items AS MATERIALIZED (
+    SELECT order_id,order_name,item_id,item,factory
+    FROM sales.live_order_items
+    WHERE order_name=ANY(%(names)s) AND factory_status<>'not_applicable'
+), parts AS (
+    SELECT i.order_id,coalesce(i.factory,'Sin asignar') label,
+           sum((i.item->>'price')::numeric * (i.item->>'quantity')::int -
+               coalesce((SELECT sum((a->>'amount')::numeric)
+                         FROM jsonb_array_elements(coalesce(i.item->'discount_allocations',
+                              old.line->'discount_allocations')) a),0)) AS weight
+    FROM items i LEFT JOIN shopify.json_orders j ON j.order_id=i.order_id
+    LEFT JOIN LATERAL (
+        SELECT line FROM jsonb_array_elements(j.raw_json->'line_items') line
+        WHERE line->>'id'=i.item_id LIMIT 1
+    ) old ON true GROUP BY 1,2
+), factories AS (
+    SELECT order_id,jsonb_object_agg(label,coalesce(weight,0)::text) weights
+    FROM parts GROUP BY order_id
+)
+SELECT o.order_name AS name,f.weights,d.delivered_on,
+       (nullif(o.doc->>'cancelled_at','')::timestamptz AT TIME ZONE 'Europe/Madrid')::date cancelled_on
+FROM sales.live_orders o LEFT JOIN factories f USING(order_id)
+LEFT JOIN sales.live_order_deliveries d USING(order_id)
+WHERE o.order_name=ANY(%(names)s)
+"""
+
+
+def enrich_dispatch(conn, rows, *, live=False):
     if not rows:
         return
-    info = {r["name"]: r for r in conn.execute(DISPATCH_SQL, ([r["order_name"] for r in rows],))}
+    names = [r["order_name"] for r in rows]
+    info = {r["name"]: r for r in conn.execute(DISPATCH_SQL, (names,))}
+    if live:
+        for current in conn.execute(LIVE_DISPATCH_SQL, {"names":names}):
+            previous = info.get(current["name"], {})
+            dates = [d for d in (current["delivered_on"],previous.get("delivered_on")) if d]
+            cancelled = current["cancelled_on"] or previous.get("cancelled_on")
+            info[current["name"]] = dict(weights=current["weights"] or previous.get("weights"),
+                                         cancelled_on=cancelled,
+                                         delivered_on=min(dates) if dates and not cancelled else None)
     for row in rows:
         data = info.get(row["order_name"], {})
         weights = data.get("weights") or {}

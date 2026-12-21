@@ -96,7 +96,8 @@ def published_sales_detail(payload: bytes, *, company: str, period: str) -> list
                 row[field] = money(data[label])
             if company == "SL" and "Fábrica" in data:
                 row["factory"] = data["Fábrica"]
-                for key, label in [("delivered_on","Fecha de entrega"), ("cancelled_on","Fecha de cancelación")]:
+                receipt = "Fecha de recepción" if "Fecha de recepción" in data else "Fecha de entrega"
+                for key, label in [("delivered_on",receipt), ("cancelled_on","Fecha de cancelación")]:
                     day = data.get(label)
                     row[key] = day.strftime("%Y-%m-%d") if day else None
                 parts = data.get("Valor de artículos por fábrica (pedidos mixtos)")

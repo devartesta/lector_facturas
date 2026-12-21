@@ -1,4 +1,4 @@
-"""Use the live SL accounting cut; keep catalog parity as the fallback."""
+"""One verified open accounting cut for the PyG and the monthly reports."""
 from collections import defaultdict
 from datetime import datetime
 import logging
@@ -18,7 +18,7 @@ def enabled(period):
             and not is_sales_period_closed(period))
 
 
-def live_sl_totals(conn, period):
+def _live_rows(conn, company, period, *, detail=False):
     """All or nothing: reconcile each reference to the same committed ledger.
 
     Neither payment-only records nor Shopify operational events are revenue.
@@ -26,38 +26,84 @@ def live_sl_totals(conn, period):
     """
     if not enabled(period):
         return []
+    currency = CURRENCIES[company]
+    select = """upper(b.country) country,sum(b.net) amount_net,count(*) n,
+                (SELECT count(*) FROM books) expected"""
+    group = "GROUP BY upper(b.country)"
+    metadata = ""
+    if detail:
+        select = """upper(b.country) country,1 n,(SELECT count(*) FROM books) expected,
+            b.period order_month_yyyymm,b.order_name,b.currency payment_currency,
+            b.gross shown_gross_presentment,b.tax shown_tax_presentment,b.net shown_net_presentment,
+            b.gross-b.tax-b.net descuadre,m.order_id,m.order_date,m.shipping_state_code,
+            m.payment_gateway_names,m.standard_rate,m.tax_rate,m.is_rever_tag,m.is_mirakl_tag,
+            0 is_hannun_tag,b.calculation_id"""
+        metadata = """JOIN sales.pyg_order_metadata m
+                    ON (m.period,m.company,m.order_name,m.calculation_id)=
+                       (b.period,b.company,b.order_name,b.calculation_id)"""
+        group = "ORDER BY b.order_name"
     try:
         with conn.transaction():
-            rows = conn.execute("""
+            if company=='LTD' and conn.execute("""
+                SELECT 1 FROM finance.pyg_ltd_sales_detail
+                WHERE order_month_yyyymm=%s AND source<>'legacy_aggregate' LIMIT 1
+            """,(period,)).fetchone():
+                return []  # Reviewed UK exchanges stay on their managed source.
+            rows = conn.execute(f"""
                 WITH books AS MATERIALIZED (
                     SELECT order_name,currency,gross,tax,net FROM sales.book_balances
-                    WHERE period=%(period)s AND company='SL' AND net IS NOT NULL
+                    WHERE period=%(period)s AND company=%(company)s AND net IS NOT NULL
                 )
-                SELECT upper(b.country) country,sum(b.net) amount_net,count(*) n,
-                       (SELECT count(*) FROM books) expected
+                SELECT {select}
                 FROM sales.pyg_book_balances b
                 JOIN sales.validation_status l ON l.job='pyg_input' AND l.id=b.calculation_id
                 JOIN sales.validation_status a ON a.job='balances' AND a.id=(l.details->>'book_id')::bigint
                 JOIN books USING(order_name,currency,gross,tax,net)
+                {metadata}
                 WHERE l.status='ok' AND a.status='ok'
                   AND a.started_at>=clock_timestamp()-interval '35 minutes'
-                  AND b.period=%(period)s AND b.company='SL' AND b.currency='EUR'
+                  AND b.period=%(period)s AND b.company=%(company)s AND b.currency=%(currency)s
                   AND NOT EXISTS (SELECT FROM finance.sales_period_freezes
-                                  WHERE period_yyyymm=b.period AND company_code='SL')
+                                  WHERE period_yyyymm=b.period AND company_code=b.company)
                   AND NOT EXISTS (SELECT FROM sales.period_closes
-                                  WHERE period=b.period AND company='SL')
-                GROUP BY upper(b.country)
-            """, {'period':period}).fetchall()
+                                  WHERE period=b.period AND company=b.company)
+                {group}
+            """, {'period':period,'company':company,'currency':currency}).fetchall()
         if (not rows or sum(r['n'] for r in rows)!=rows[0]['expected']
-                or any(not r['country'] or r['country'] in ('GB','US') for r in rows)):
-            LOG.warning('PyG live SL unavailable or incomplete period=%s',period)
+                or any(not r['country'] or {'GB':'LTD','US':'INC'}.get(r['country'],'SL')!=company for r in rows)):
+            LOG.warning('PyG live %s unavailable or incomplete period=%s',company,period)
             return []
-        LOG.info('PyG source=live-books company=SL period=%s orders=%s',period,rows[0]['expected'])
+        LOG.info('PyG source=live-books company=%s period=%s orders=%s',company,period,rows[0]['expected'])
+        if detail:
+            for row in rows:
+                row['shipping_country_code'] = row.pop('country')
+                row.pop('expected')
+                row.pop('n')
+            _index(rows, currency)
+            return rows
         return [dict(order_month_yyyymm=period,shipping_country_code=r['country'],
-                     payment_currency='EUR',amount_net=r['amount_net']) for r in rows]
+                     payment_currency=currency,amount_net=r['amount_net']) for r in rows]
     except Exception as exc:
-        LOG.warning('PyG live SL fallback period=%s error=%s',period,type(exc).__name__)
+        LOG.warning('PyG live %s fallback period=%s error=%s',company,period,type(exc).__name__)
         return []
+
+
+def live_sl_totals(conn, period):
+    return _live_rows(conn, 'SL', period)
+
+
+def live_report_detail(conn, company, period):
+    if not enabled(period):
+        return None
+    rows = _live_rows(conn, company, period, detail=True)
+    if rows:
+        return rows
+    if company=='LTD':
+        from lector_facturas.ltd_sales_accounting import collect_ltd_accounting_detail
+        managed = collect_ltd_accounting_detail(conn,period=period)
+        if managed:
+            return managed
+    raise RuntimeError(f"No complete verified PyG detail for {company}/{period}; publication blocked")
 
 
 def _index(rows, currency):
@@ -134,13 +180,19 @@ def _reference(conn,company,period):
     return rows
 
 
-def native_totals(conn, company, sales):
+def native_totals(conn, company, sales, *, year=None):
     # The caller already loaded the original amounts. Never modify closed rows
     # or a different company/month when an input is late or unavailable.
     result = []
+    seen = set()
     for row in sales:
         period = str(row['order_month_yyyymm'])
+        seen.add(period)
         if enabled(period):
+            live = _live_rows(conn,company,period)
+            if live:
+                result.extend(live)
+                continue
             try:
                 with conn.transaction():
                     new = _candidate(conn,company,period)
@@ -159,4 +211,9 @@ def native_totals(conn, company, sales):
             except Exception as exc:
                 LOG.warning('PyG source=legacy company=%s period=%s error=%s',company,period,type(exc).__name__)
         result.append(row)
+    if year:
+        for month in range(1,13):
+            period = f'{year}{month:02}'
+            if period not in seen and enabled(period):
+                result.extend(_live_rows(conn,company,period))
     return result

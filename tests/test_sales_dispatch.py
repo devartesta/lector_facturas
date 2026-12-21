@@ -48,7 +48,31 @@ def test_dispatch_roundtrip_does_not_change_accounting():
     assert list(allocations(closed[0])) == list(allocations(rows[0]))
 
 
-def test_dispatch_requires_all_packages_and_final_sku_route():
+def test_receipt_and_timing_do_not_duplicate_sold_order_or_vat():
+    rows = [sale()]
+    bridge = dict(source_period='202610',booking_period='202611',order_name=rows[0]['order_name'],
+                  shipping_country_code='DE',amount_net=D('15.36'))
+    data = GestoriaReportData("202611","SL","EUR","EU",_build_summary_from_detail(rows),rows,{},D(0),
+                              carryovers=(bridge,))
+    content = build_gestoria_workbook(data)
+    wb = load_workbook(BytesIO(content))
+    assert wb["Detail"]["P5"].value == "Fecha de recepción"
+    assert next(r[7] for r in wb["Summary"].values if r[0]=="Shopify · Neto PyG (EUR)")==115.19
+    closed = published_sales_detail(content,company="SL",period="202611")
+    assert len(closed)==1 and closed[0]['shown_net_presentment']==D('99.83')
+    assert closed[0]['shown_tax_presentment']==D('18.97')
+    wb["Detail"]["P5"]="Fecha de entrega"
+    old=BytesIO()
+    wb.save(old)
+    assert published_sales_detail(old.getvalue(),company="SL",period="202611")[0]["delivered_on"]=="2026-11-18"
+
+
+def test_us_summary_preserves_state():
+    rows=[dict(sale(),shipping_country_code='US',shipping_state_code=s) for s in ('CA','NY')]
+    assert {r['shipping_state_code'] for r in _build_summary_from_detail(rows)}=={'CA','NY'}
+
+
+def test_dispatch_first_confirmed_package_and_final_sku_route():
     import os
     import psycopg
     import pytest
@@ -75,7 +99,7 @@ def test_dispatch_requires_all_packages_and_final_sku_route():
                 delivered_at timestamptz, delivered_status_at timestamptz, returned_at timestamptz);
             CREATE TEMP TABLE tracking_events (target_id int, status_category text);
             INSERT INTO orders VALUES ('AS-A','123');
-            INSERT INTO json_orders VALUES ('123','{"fulfillment_status":"fulfilled",
+            INSERT INTO json_orders VALUES ('123','{"fulfillment_status":"partial","created_at":"2026-11-01",
                 "line_items":[{"sku":"A","quantity":1,"price":"11","discount_allocations":[{"amount":"1"}]},
                               {"sku":"B","quantity":2,"price":"15"}],
                 "fulfillments":[{"id":"7","status":"success","tracking_numbers":["z"]},
@@ -88,13 +112,15 @@ def test_dispatch_requires_all_packages_and_final_sku_route():
             INSERT INTO tracking_targets VALUES
                 (1,'gid://shopify/Order/123','gid://shopify/Fulfillment/7',true,'UPS','z'),
                 (2,'gid://shopify/Order/123','gid://shopify/Fulfillment/8',true,'GLS','y');
-            INSERT INTO tracking_latest VALUES (1,'delivered','2026-11-05',null,null);
+            INSERT INTO tracking_latest VALUES (1,'delivered','2026-11-05 10:00+00',null,null);
         """)
         def result():
             return conn.execute(sql, (["AS-A"],)).fetchone()
         assert result()["weights"] == {"Apphoto":"10", "DCT":"30"}
-        assert result()["delivered_on"] is None
+        assert result()["delivered_on"] == date(2026, 11, 5)
         conn.execute("INSERT INTO tracking_latest VALUES (2,'delivered','2026-11-08 23:40+00',null,null)")
-        assert result()["delivered_on"] == date(2026, 11, 9)
+        assert result()["delivered_on"] == date(2026, 11, 5)
         conn.execute("INSERT INTO tracking_events VALUES (1,'returned')")
+        assert result()["delivered_on"] == date(2026, 11, 9)
+        conn.execute("INSERT INTO tracking_events VALUES (2,'returning')")
         assert result()["delivered_on"] is None

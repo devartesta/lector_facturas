@@ -82,3 +82,34 @@ def test_live_sl_rejects_missing_or_foreign_rows(conn):
         assert not guard.live_sl_totals(conn,'202612')
     conn.execute.side_effect=RuntimeError()
     assert not guard.live_sl_totals(conn,'202612')
+
+
+@pytest.mark.parametrize('company,currency,country',[('SL','EUR','ES'),('INC','USD','US'),('LTD','GBP','GB')])
+def test_monthly_report_and_pyg_same_native_cut(conn,company,currency,country):
+    conn.execute.return_value.fetchone.return_value=None
+    data = dict(sale(currency=currency,country=country),country=country,n=1,expected=1,calculation_id=41)
+    conn.execute.return_value.fetchall.return_value=[data.copy()]
+    rows = guard.live_report_detail(conn,company,'202612')
+    assert rows[0]['calculation_id']==41 and rows[0]['shipping_country_code']==country
+    conn.execute.return_value.fetchall.return_value=[dict(country=country,n=1,expected=1,amount_net=D('100'))]
+    stale = dict(order_month_yyyymm='202612',amount_net=D('90'),payment_currency=currency)
+    totals = (guard.live_sl_totals(conn,'202612') if company=='SL'
+              else guard.native_totals(conn,company,[stale]))
+    assert totals[0]['amount_net']==rows[0]['shown_net_presentment']
+    assert totals[0]['payment_currency']==currency
+    assert guard.live_report_detail(conn,company,'202611') is None
+
+
+def test_monthly_report_blocks_partial_or_missing_metadata(conn):
+    for data in ([],[dict(sale(),country='DE',n=1,expected=2)]):
+        conn.execute.return_value.fetchall.return_value=data
+        with pytest.raises(RuntimeError,match='publication blocked'):
+            guard.live_report_detail(conn,'SL','202612')
+
+
+def test_uk_reviewed_exchange_does_not_get_overwritten(conn,monkeypatch):
+    from lector_facturas import ltd_sales_accounting
+    conn.execute.return_value.fetchone.return_value={'managed':1}
+    reviewed = [sale(currency='GBP',country='GB')]
+    monkeypatch.setattr(ltd_sales_accounting,'collect_ltd_accounting_detail',lambda *args,**kw:reviewed)
+    assert guard.live_report_detail(conn,'LTD','202612')==reviewed
