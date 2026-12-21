@@ -201,6 +201,8 @@ def collect_pyg_ltd_data(*, year: int, database_url: str | None) -> PygLtdDataBu
             """,
             {"period": f"{year}%"},
         ).fetchall()
+        from lector_facturas.pyg_sales_source import native_totals
+        sales = native_totals(conn, "LTD", sales)
         docs = conn.execute(
             """
             SELECT

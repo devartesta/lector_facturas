@@ -1,5 +1,27 @@
 # Cierre mensual de ventas
 
+## Conexión del PyG con artesta-sales (periodos abiertos)
+
+En lector-facturas-api, PYG_ARTESTA_SALES=1 activa la lectura de
+sales.pyg_book_balances. El servicio sales-api lo prepara cada 15 minutos
+con SALES_PYG_INPUT=1, usando los pedidos del mismo catálogo de cierre y
+las reglas contables del motor, no los importes operativos de Shopify.
+No requiere exponer la API privada de pedidos. El PyG mantiene sus FX
+habituales y aplica el traslado aprobado de SL solo después de seleccionar
+los importes nativos. No alimentar el informe con paid ni con daily_sales.
+
+El lector mantiene el origen anterior en paralelo: verifica periodo abierto,
+última ejecución correcta de menos de 35 minutos y coincidencia de todas las
+referencias, país, divisa, bruto, impuesto y neto. Para INC y LTD también
+comprueba el total previo; si LTD solo ofrece agregado contrasta el desglose
+con el bruto, impuesto y neto del mes. Cualquier diferencia o indisponibilidad
+mantiene la fuente anterior para esa sociedad y mes. Buscar en los logs
+«PyG source=legacy» para identificar los casos. Un aviso no autoriza cambios.
+
+Para revertir la lectura basta desactivar PYG_ARTESTA_SALES y reiniciar
+el servicio. Conservar ambas vías al menos siete días y hasta validar un
+cierre mensual completo. No retirar la anterior sin aprobación explícita.
+
 Norma de Adrià, 3 de diciembre de 2026: las ventas de SL, LTD e INC no se
 recalculan después de las 23:59 del día 1 del mes siguiente, Europe/Madrid.
 El cierre entra en vigor a las 00:00 del día 2, incluidos cambios de año y DST.

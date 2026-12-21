@@ -360,8 +360,8 @@ def _collect_sl_shopify_sales_rows(*, conn: Any, year: int, skip_periods=frozens
         """
     ).fetchall()
     totals: dict[tuple[str, str, str], Decimal] = {}
-    for detail_row in detail_rows:
-        normalized = normalize_sl_sales_detail_row(detail_row)
+    from lector_facturas.pyg_sales_source import sl_detail
+    for normalized in sl_detail(conn, [normalize_sl_sales_detail_row(r) for r in detail_rows]):
         key = (
             str(normalized["order_month_yyyymm"]),
             str(normalized.get("shipping_country_code") or "XX").upper(),
