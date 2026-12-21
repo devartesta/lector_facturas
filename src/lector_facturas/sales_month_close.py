@@ -174,9 +174,7 @@ def preserve_closed_sales_period(*, database_url: str, company: str, period: str
         if len(folders) != 1:
             raise ValueError(f"Closed sales {company}/{period}: missing or ambiguous Drive folder {part}")
         parent = str(folders[0]["id"])
-    # December's old hourly file is a partial preview, never a valid close.
-    suffix = "_cierre" if period == LOCKED_BOOKS_START else ""
-    files = client.list_files(parent_id=parent, name=f"shopify_sales_{company.lower()}_{period}{suffix}.xlsx")
+    files = client.list_files(parent_id=parent, name=f"shopify_sales_{company.lower()}_{period}.xlsx")
     if len(files) != 1:
         raise ValueError(f"Closed sales {company}/{period}: one published Excel is required; recalculation is forbidden")
     file_id = str(files[0]["id"])

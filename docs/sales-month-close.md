@@ -44,8 +44,7 @@ traslados y comisiones de INC. Sin detalle íntegro no se publica. No se
 recalculan ventas. El Excel se lee de ese cierre y se contrasta antes de
 subirlo. Un bloqueo por sociedad y mes y finance.sales_export_receipts evitan
 duplicados. Solo se reintentan pendientes ese mismo día. No se sustituyen
-archivos existentes. En diciembre de 2026 se usa el sufijo _cierre.xlsx para
-distinguirlo de los provisionales. Desde enero se usa el nombre habitual.
+archivos existentes. El nombre definitivo es shopify_sales_{sociedad}_{AAAAMM}.xlsx.
 
 Para recuperar el histórico, el Excel definitivo publicado es la referencia. Un cierre ausente en
 `finance.sales_period_freezes` se conserva leyendo ese archivo original en

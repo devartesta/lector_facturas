@@ -873,9 +873,7 @@ def sync_gestoria_to_drive(
             for part in [_COMPANY_ENTITY[company], period[:4], period, *_GESTORIA_FOLDER_PATH]:
                 folder = str(client.ensure_folder(name=part, parent_id=folder)["id"])
 
-        # December already has previews created by the former hourly task.
-        suffix = "_cierre" if period == LOCKED_BOOKS_START else ""
-        name = f"shopify_sales_{company.lower()}_{period}{suffix}.xlsx"
+        name = f"shopify_sales_{company.lower()}_{period}.xlsx"
         existing = client.list_files(parent_id=folder, name=name)
         if len(existing) > 1:
             raise ValueError(f"Ambiguous Drive publication: {name}")

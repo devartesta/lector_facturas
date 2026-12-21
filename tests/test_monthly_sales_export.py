@@ -104,7 +104,7 @@ def test_real_receipt_prevents_duplicate_upload(monkeypatch):
             return pyg_sync.sync_gestoria_to_drive(settings=settings, company_code="SL",
                                                    period_yyyymm="202612", drive_folder_id="test")
         first = run()
-        assert first.drive_file_name == "shopify_sales_sl_202612_cierre.xlsx"
+        assert first.drive_file_name == "shopify_sales_sl_202612.xlsx"
         assert run() == first
         assert pyg_sync.pending_sales_exports("202612") == ["LTD", "INC"]
         assert ledger.call_count == drive.upload_file.call_count == 1
