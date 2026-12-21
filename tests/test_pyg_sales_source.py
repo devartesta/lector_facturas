@@ -61,3 +61,24 @@ def test_switch_off_and_automatic_close(monkeypatch):
     assert not guard.enabled('202612')
     monkeypatch.setenv('PYG_ARTESTA_SALES','1')
     assert not guard.enabled('202201') and not guard.enabled('209901')
+
+
+def test_live_sl_uses_verified_ledger_not_stale_catalog(conn):
+    rows = [dict(country='ES',amount_net=D('150'),n=2,expected=3),
+            dict(country='DE',amount_net=D('-20'),n=1,expected=3)]
+    conn.execute.return_value.fetchall.return_value=rows
+    result=guard.live_sl_totals(conn,'202612')
+    assert sum(r['amount_net'] for r in result)==D('130')
+    assert result[1]==dict(order_month_yyyymm='202612',payment_currency='EUR',
+                           shipping_country_code='DE',amount_net=D('-20'))
+    assert not guard.live_sl_totals(conn,'202611')
+    assert conn.execute.call_count==1
+
+
+def test_live_sl_rejects_missing_or_foreign_rows(conn):
+    partial=dict(country='ES',amount_net=D('10'),n=1,expected=2)
+    for rows in ([],[partial],[dict(partial,country='GB',expected=1)]):
+        conn.execute.return_value.fetchall.return_value=rows
+        assert not guard.live_sl_totals(conn,'202612')
+    conn.execute.side_effect=RuntimeError()
+    assert not guard.live_sl_totals(conn,'202612')

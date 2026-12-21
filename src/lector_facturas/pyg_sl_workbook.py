@@ -280,8 +280,19 @@ def _collect_sl_shopify_sales_rows(*, conn: Any, year: int, skip_periods=frozens
     table_names = [str(row["tablename"]) for row in table_rows]
     frozen = frozen_periods(conn, company_code=COMPANY_CODE, year=year)
     frozen_rows = _frozen_sl_sales_rows(conn=conn, periods=frozen - skip_periods)
-    table_names = [name for name in table_names if name[-6:] not in frozen | skip_periods]
+    from lector_facturas.pyg_sales_source import live_sl_totals
+    # A webhook may arrive before the first monthly catalog table exists.
+    live = {}
+    for period in month_keys(year):
+        if period not in frozen | skip_periods:
+            current = live_sl_totals(conn,period)
+            if current:
+                live[period] = current
+    current_rows = [r for group in live.values() for r in group]
+    table_names = [name for name in table_names if name[-6:] not in frozen | skip_periods | set(live)]
     if not table_names:
+        if current_rows:
+            return _merge_sl_sales_rows(current_rows, frozen_rows)
         if frozen_rows or skip_periods:
             return frozen_rows
         return conn.execute(
@@ -377,7 +388,7 @@ def _collect_sl_shopify_sales_rows(*, conn: Any, year: int, skip_periods=frozens
         }
         for (period, country, currency), amount in sorted(totals.items())
     ]
-    return _merge_sl_sales_rows(live_rows, frozen_rows)
+    return _merge_sl_sales_rows(live_rows + current_rows, frozen_rows)
 
 
 def _frozen_sl_sales_rows(*, conn: Any, periods: set[str]) -> list[dict[str, Any]]:

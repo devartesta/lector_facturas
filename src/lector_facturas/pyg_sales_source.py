@@ -1,4 +1,4 @@
-"""Read native open sales only on exact agreement with the existing PyG."""
+"""Use the live SL accounting cut; keep catalog parity as the fallback."""
 from collections import defaultdict
 from datetime import datetime
 import logging
@@ -16,6 +16,48 @@ def enabled(period):
     return (os.getenv('PYG_ARTESTA_SALES') == '1'
             and period <= datetime.now(ZoneInfo('Europe/Madrid')).strftime('%Y%m')
             and not is_sales_period_closed(period))
+
+
+def live_sl_totals(conn, period):
+    """All or nothing: reconcile each reference to the same committed ledger.
+
+    Neither payment-only records nor Shopify operational events are revenue.
+    The November carry and other timing corrections are applied by the caller.
+    """
+    if not enabled(period):
+        return []
+    try:
+        with conn.transaction():
+            rows = conn.execute("""
+                WITH books AS MATERIALIZED (
+                    SELECT order_name,currency,gross,tax,net FROM sales.book_balances
+                    WHERE period=%(period)s AND company='SL' AND net IS NOT NULL
+                )
+                SELECT upper(b.country) country,sum(b.net) amount_net,count(*) n,
+                       (SELECT count(*) FROM books) expected
+                FROM sales.pyg_book_balances b
+                JOIN sales.validation_status l ON l.job='pyg_input' AND l.id=b.calculation_id
+                JOIN sales.validation_status a ON a.job='balances' AND a.id=(l.details->>'book_id')::bigint
+                JOIN books USING(order_name,currency,gross,tax,net)
+                WHERE l.status='ok' AND a.status='ok'
+                  AND a.started_at>=clock_timestamp()-interval '35 minutes'
+                  AND b.period=%(period)s AND b.company='SL' AND b.currency='EUR'
+                  AND NOT EXISTS (SELECT FROM finance.sales_period_freezes
+                                  WHERE period_yyyymm=b.period AND company_code='SL')
+                  AND NOT EXISTS (SELECT FROM sales.period_closes
+                                  WHERE period=b.period AND company='SL')
+                GROUP BY upper(b.country)
+            """, {'period':period}).fetchall()
+        if (not rows or sum(r['n'] for r in rows)!=rows[0]['expected']
+                or any(not r['country'] or r['country'] in ('GB','US') for r in rows)):
+            LOG.warning('PyG live SL unavailable or incomplete period=%s',period)
+            return []
+        LOG.info('PyG source=live-books company=SL period=%s orders=%s',period,rows[0]['expected'])
+        return [dict(order_month_yyyymm=period,shipping_country_code=r['country'],
+                     payment_currency='EUR',amount_net=r['amount_net']) for r in rows]
+    except Exception as exc:
+        LOG.warning('PyG live SL fallback period=%s error=%s',period,type(exc).__name__)
+        return []
 
 
 def _index(rows, currency):
