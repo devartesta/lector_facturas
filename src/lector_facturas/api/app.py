@@ -10,7 +10,7 @@ from threading import Lock
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 
 from lector_facturas.api.schemas import (
@@ -918,6 +918,7 @@ def create_app() -> FastAPI:
     def run_sales_reports(
         period_yyyymm: str | None = None,
         settings: AppSettings = Depends(get_settings),
+        background_tasks: BackgroundTasks = None,
     ) -> SalesReportsRunOut:
         """Keep payment reconciliation independent of the day-2 sales export."""
         from lector_facturas.period_lock import monthly_sales_due
@@ -949,6 +950,9 @@ def create_app() -> FastAPI:
                 results.append(HourlyStepResult(step=task, status="ok", detail=result.drive_file_name))
             except Exception as exc:
                 results.append(HourlyStepResult(step=task, status="error", detail=str(exc)))
+        if period == current and background_tasks is not None:
+            from lector_facturas.bank_feed import daily_scan
+            background_tasks.add_task(daily_scan, settings)
         return SalesReportsRunOut(period_yyyymm=period, results=results)
 
     @app.post("/jobs/pyg/run", response_model=PygRunOut)
