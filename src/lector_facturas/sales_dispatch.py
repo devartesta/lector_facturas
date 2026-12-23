@@ -1,16 +1,18 @@
-"""Read-only SL dispatch metadata. Never use logistics to determine sales or VAT."""
+"""Read-only dispatch metadata. Never use logistics to determine sales or VAT."""
 from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 
 
 # Matrixfy exports include manual re-routes not present in the scheduled sender.
 # Use an export date from the filename when available, not its later import date.
-DISPATCH_SQL = """
+_ORDERS = """
 WITH orders AS MATERIALIZED (
     SELECT o.pedido_id AS name, o.order_id, j.raw_json AS doc
     FROM shopify.orders o JOIN shopify.json_orders j USING (order_id)
     WHERE o.pedido_id = ANY(%s)
 ), routes AS (
+"""
+_LEGACY_ROUTES = """
     SELECT order_name AS name, upper(trim(line_sku)) AS sku,
            CASE WHEN destination_folder='canarias' THEN 'Apphoto Canarias'
                 WHEN factory_id='dct' THEN 'DCT' ELSE initcap(factory_id) END AS factory,
@@ -21,12 +23,14 @@ WITH orders AS MATERIALIZED (
     SELECT d.name, upper(trim(d.line_sku)),
            CASE csv_factory_name WHEN 'orders' THEN 'Apphoto' WHEN 'dct_ok' THEN 'DCT'
                 WHEN 'pressing' THEN 'Pressing' WHEN 'canarias' THEN 'Apphoto Canarias'
-                WHEN 'jondo_ok' THEN 'Jondo' WHEN 'proco_ok' THEN 'Proco' WHEN 'tginc' THEN 'TG Inc' END,
+                WHEN 'jondo_ok' THEN 'Pressing' WHEN 'proco_ok' THEN 'Proco' WHEN 'tginc' THEN 'TG Inc' END,
            coalesce(to_timestamp(substring(csv_origin_filename FROM '_(20[0-9]{6}_[0-9]{4})[.]'),
                                  'YYYYMMDD_HH24MI')::timestamp, csv_consult_date), 0
     FROM supply.matrixfy_detail d JOIN orders USING (name)
     WHERE csv_factory_name IN ('orders','dct_ok','pressing','canarias','jondo_ok','proco_ok','tginc')
       AND line_type='Line Item'
+"""
+_WEIGHTS = """
 ), latest AS (
     SELECT DISTINCT ON (name,sku) name,sku,factory FROM routes
     WHERE nullif(sku,'') IS NOT NULL AND factory IS NOT NULL
@@ -45,7 +49,10 @@ WITH orders AS MATERIALIZED (
 ), factories AS (
     SELECT name, jsonb_object_agg(label,coalesce(weight,0)::text ORDER BY label) AS weights
     FROM weights GROUP BY name
-), packages AS (
+)
+"""
+DISPATCH_SQL = _ORDERS + _LEGACY_ROUTES + _WEIGHTS + """
+, packages AS (
     SELECT o.name, coalesce(l.delivered_at,l.delivered_status_at) AS delivered_at
     FROM orders o CROSS JOIN LATERAL jsonb_array_elements(o.doc->'fulfillments') f
     JOIN gls_tracking.tracking_targets t ON t.shopify_order_id='gid://shopify/Order/'||o.order_id
@@ -72,7 +79,8 @@ FROM orders LEFT JOIN factories USING(name) LEFT JOIN delivered USING(name)
 
 LIVE_DISPATCH_SQL = """
 WITH items AS MATERIALIZED (
-    SELECT order_id,order_name,item_id,item,factory
+    SELECT order_id,order_name,item_id,item,
+           CASE WHEN factory_folder='jondo_ok' AND factory='Jondo' THEN 'Pressing' ELSE factory END AS factory
     FROM sales.live_order_items
     WHERE order_name=ANY(%(names)s) AND factory_status<>'not_applicable'
 ), parts AS (
@@ -120,9 +128,51 @@ def enrich_dispatch(conn, rows, *, live=False):
             row[key] = data[key].isoformat() if data.get(key) else None
 
 
+_REGIONAL_DISPATCH = _ORDERS + """
+    SELECT order_name AS name, sku_key AS sku,
+           CASE WHEN factory='Jondo' AND (factory_folder='jondo_us' OR factory_file ~* '(^|_)US(_|[.])') THEN 'Jondo US'
+                WHEN factory='Jondo' AND (factory_folder='jondo_uk' OR factory_file ~* '(^|_)UK(_|[.])') THEN 'Jondo UK'
+                ELSE factory END AS factory,
+           factory_at AS sent,
+           CASE factory_source WHEN 'sender' THEN 2 WHEN 'matrixfy_reference' THEN 0 ELSE 1 END AS priority
+    FROM sales.live_factory_routes JOIN orders ON order_name=orders.name
+    WHERE factory_at < %s
+""" + _WEIGHTS + """
+SELECT name, weights, (nullif(doc->>'cancelled_at','')::timestamptz AT TIME ZONE 'Europe/Madrid')::date cancelled_on
+FROM orders LEFT JOIN factories USING(name)
+"""
+
+
+def enrich_closed_dispatch(conn, rows, company, deadline):
+    """Capture logistics once, at freeze time. Date-only delivery is specific to SL."""
+    if company == "SL":
+        enrich_dispatch(conn, rows, live=True)
+    else:
+        names = [r["order_name"] for r in rows]
+        info = {r["name"]: r for r in conn.execute(_REGIONAL_DISPATCH, (names, deadline))}
+        for row in rows:
+            data = info.get(row["order_name"], {})
+            weights = data.get("weights") or {}
+            row["factory"] = " + ".join(sorted(weights)) if set(weights) - {"Sin asignar"} else None
+            row["factory_weights"] = weights if len(weights) > 1 else {}
+            cancelled = data.get("cancelled_on")
+            row["cancelled_on"] = cancelled.isoformat() if cancelled else None
+    for row in rows:
+        for field in ("cancelled_on", "delivered_on"):
+            if row.get(field) and row[field] >= deadline.date().isoformat():
+                row[field] = None
+
+
 def allocations(row):
     """Allocate in cents. Leave the residual on the largest share, never change the order."""
     totals = [Decimal(str(row[f"shown_{key}_presentment"])) for key in ("gross","tax","net")]
+    if row.get("factory_allocations"):
+        # A recovered publication already contains the exact rounded line amounts.
+        parts = [(factory, *map(Decimal, values)) for factory, *values in row["factory_allocations"]]
+        if [sum(column) for column in list(zip(*parts))[1:]] != totals:
+            raise ValueError(f"Invalid published allocation: {row['order_name']}")
+        yield from parts
+        return
     weights = {k: Decimal(str(v or 0)) for k,v in row.get("factory_weights", {}).items()}
     total = sum(weights.values())
     if not weights or total <= 0 or min(weights.values()) < 0:

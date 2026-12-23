@@ -11,6 +11,25 @@ LOG = logging.getLogger(__name__)
 FIELDS = ('shown_gross_presentment','shown_tax_presentment','shown_net_presentment')
 CURRENCIES = {'SL':'EUR','LTD':'GBP','INC':'USD'}
 
+# Only the native-currency sales freeze may separate an FX warning on a
+# payment from a complete, already valued sale. Never clear the payment alert.
+_PAYMENT_ONLY_REVIEW = """
+    a.status='review' AND (a.details->>'unidentified_payments')::int=0
+    AND (a.details->>'missing_fx')::int>0
+    AND a.details - ARRAY['periods','missing_fx','unidentified_payments']='{}'::jsonb
+    AND (a.details->>'missing_fx')::int=(
+        SELECT count(*) FROM sales.book_balances p
+        WHERE p.period=%(period)s AND p.rate_eur IS NULL
+          AND p.gross IS NULL AND p.net IS NULL AND p.tax IS NULL
+          AND coalesce(p.paid,p.unsettled) IS NOT NULL
+          AND EXISTS (SELECT FROM sales.book_balances s
+                      WHERE (s.period,s.company,s.order_name)=(p.period,p.company,p.order_name)
+                        AND s.currency<>p.currency AND s.net IS NOT NULL AND s.rate_eur>0))
+    AND NOT EXISTS (SELECT FROM sales.book_balances s
+                    WHERE s.period=%(period)s AND s.net IS NOT NULL
+                      AND coalesce(s.rate_eur,0)<=0)
+"""
+
 
 def enabled(period):
     return (os.getenv('PYG_ARTESTA_SALES') == '1'
@@ -27,6 +46,9 @@ def _live_rows(conn, company, period, *, detail=False, deadline=None):
     if deadline is None and not enabled(period):
         return []
     currency = CURRENCIES[company]
+    verified = "a.status='ok'"
+    if detail and deadline is not None:
+        verified += f" OR ({_PAYMENT_ONLY_REVIEW})"
     select = """upper(b.country) country,sum(b.net) amount_net,count(*) n,
                 (SELECT count(*) FROM books) expected"""
     group = "GROUP BY upper(b.country)"
@@ -60,7 +82,7 @@ def _live_rows(conn, company, period, *, detail=False, deadline=None):
                 JOIN sales.validation_status a ON a.job='balances' AND a.id=(l.details->>'book_id')::bigint
                 JOIN books USING(order_name,currency,gross,tax,net)
                 {metadata}
-                WHERE l.status='ok' AND a.status='ok'
+                WHERE l.status='ok' AND ({verified})
                   AND a.started_at>=coalesce(%(deadline)s::timestamptz,clock_timestamp())-interval '35 minutes'
                   AND (%(deadline)s::timestamptz IS NULL OR
                        (clock_timestamp()>=%(deadline)s AND a.finished_at<%(deadline)s

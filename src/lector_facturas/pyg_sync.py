@@ -816,7 +816,8 @@ def pending_sales_exports(period: str) -> list[str]:
 def _check_closed_export(payload, report):
     from decimal import Decimal
     from lector_facturas.sales_month_close import published_sales_detail
-    rows = published_sales_detail(payload, company=report.company_code, period=report.period_yyyymm)
+    rows = published_sales_detail(payload, company=report.company_code, period=report.period_yyyymm,
+                                  report=report)
 
     def signature(detail):
         return {r["order_name"]: (
@@ -891,7 +892,7 @@ def sync_gestoria_to_drive(
 
         result = GestoriaSyncResult(company, period, folder, str(file["id"]), name,
                                     str(file.get("webViewLink", "")),
-                                    len(report.resumen_rows), len(report.detalle_rows))
+                                    *(report.export_counts or (len(report.resumen_rows), len(report.detalle_rows))))
         conn.execute("""
             INSERT INTO finance.sales_export_receipts
                 (company_code,period_yyyymm,source_hash,drive_folder_id,drive_file_id,drive_file_name,

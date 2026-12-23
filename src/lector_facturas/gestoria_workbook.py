@@ -142,6 +142,8 @@ class GestoriaReportData:
     monthly_total_fee: Decimal          # SUM(total_cost_amount) from payment_fee_monthly_summary (INC only, else 0)
     accounting_source: str = ""
     carryovers: tuple[dict, ...] = ()
+    monthly_close: bool = False
+    export_counts: tuple[int, int] | None = None
 
 
 def _sl_carryovers(conn, period):
@@ -488,6 +490,7 @@ def collect_gestoria_data(
         monthly_total_fee=monthly_total_fee,
         accounting_source=accounting_source,
         carryovers=carryovers,
+        monthly_close=bool(frozen and frozen["frozen_by"] == "monthly_locked_books"),
     )
 
 
@@ -500,8 +503,12 @@ def build_gestoria_workbook(data: GestoriaReportData) -> bytes:
     month       = int(data.period_yyyymm[4:])
     month_label = f"{MONTH_NAMES_EN[month - 1]} {year}"
 
-    _add_summary_sheet(wb, data, month_label)
-    _add_detail_sheet(wb, data, month_label)
+    if data.monthly_close:
+        from lector_facturas.monthly_sales_layout import write_monthly
+        write_monthly(wb, data, month_label)
+    else:
+        _add_summary_sheet(wb, data, month_label)
+        _add_detail_sheet(wb, data, month_label)
 
     buf = BytesIO()
     wb.save(buf)

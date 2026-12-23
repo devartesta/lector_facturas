@@ -63,12 +63,17 @@ def accounting_history_sql(company: str, *, snapshots_only: bool = False) -> str
     """
 
 
-def published_sales_detail(payload: bytes, *, company: str, period: str) -> list[dict]:
+def published_sales_detail(payload: bytes, *, company: str, period: str, report=None) -> list[dict]:
     """Read exact published cents, checking Summary against the full Detail."""
     currency = COMPANIES[company][1]
     workbook = load_workbook(BytesIO(payload), read_only=True, data_only=True)
     money = lambda value: Decimal(str(value)).quantize(Decimal("0.01"))
     try:
+        if workbook["Detail"]["B6"].value == "Order / invoice":
+            from lector_facturas.monthly_sales_layout import read_monthly
+            return read_monthly(workbook, company, period, currency, report)
+        if report is not None and report.monthly_close:
+            raise ValueError("Existing workbook is not a verified day-two publication")
         values = iter(workbook["Detail"].values)
         header = next(row for row in values if "Order #" in row and "Gross" in row)
         rows = []
@@ -126,7 +131,7 @@ def _capture_locked_books(conn, company: str, period: str) -> None:
     """Copy the last pre-deadline ledger; PostgreSQL already prohibits period writes."""
     from lector_facturas.gestoria_workbook import _report_fees, _sl_carryovers
     from lector_facturas.pyg_sales_source import _live_rows
-    from lector_facturas.sales_dispatch import enrich_dispatch
+    from lector_facturas.sales_dispatch import enrich_closed_dispatch
 
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"sales-month-close:{company}:{period}",))
     if get_period_freeze(conn, company_code=company, period_yyyymm=period):
@@ -137,8 +142,8 @@ def _capture_locked_books(conn, company: str, period: str) -> None:
     if not rows:
         raise ValueError(f"No complete verified pre-close ledger for {company}/{period}")
     carryovers = ()
+    enrich_closed_dispatch(conn, rows, company, sales_deadline(period))
     if company == "SL":
-        enrich_dispatch(conn, rows, live=True)
         carryovers = _sl_carryovers(conn, period)
     fees, monthly_fee = _report_fees(conn, company, period, rows)
     totals = dict(orders=len(rows), currency=COMPANIES[company][1],

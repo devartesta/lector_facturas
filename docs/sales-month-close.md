@@ -16,8 +16,20 @@ impuesto y neto con sales.book_balances. Si no está disponible, el PyG
 conserva la vía anterior. El Excel mensual necesita además los datos de
 sales.pyg_order_metadata del mismo cálculo: si está incompleto se bloquea
 la publicación. Se respeta el detalle contable específico de LTD cuando existe.
-En SL, GRAND TOTAL cuadra con Detail. Si hay traslados aprobados, se muestran
-aparte en Summary por pedido hasta Shopify · Neto PyG, sin duplicar el IVA.
+En los cierres automáticos desde 202612, Summary y Detail están en inglés.
+Summary agrupa por origen, fábrica, destino y tipo registrado. INC también
+desglosa por estado y muestra su neto una sola vez. Detail incluye Delivery
+date en SL (primera entrega confirmada; vacío si no consta). Los traslados
+aprobados de SL se explican al pie de Detail, sin duplicar el IVA. Las
+comisiones de INC y el recuento de pedidos se asignan una sola vez a la
+línea principal. Las demás líneas conservan su importe por fábrica.
+
+Al cerrar, una alerta exclusivamente de cambio del cobro no bloquea la venta
+en moneda de la sociedad si se identifica el mismo pedido, mes y sociedad con
+venta ya valorada y tipo positivo. Se comprueba cada cobro sin cambio contra
+el recuento del cálculo. Sin venta, con otra alerta, pagos sin identificar o
+cambio pendiente en ventas, se mantiene el bloqueo. No se convierte el pago,
+no se da por conciliado y no se cambia el criterio del PyG abierto.
 
 Para revertir la lectura basta desactivar PYG_ARTESTA_SALES y reiniciar
 el servicio. Conservar ambas vías al menos siete días y hasta validar un
@@ -39,12 +51,16 @@ las sociedades pendientes para el mes anterior. Instalar antes de desplegar
 
 Al llegar al cierre, los libros de artesta-sales quedan bloqueados por fecha.
 La primera lectura del día 2 guarda en finance.sales_period_freezes el último
-cálculo validado de los 35 minutos anteriores al corte, con logística de SL,
+cálculo validado de los 35 minutos anteriores al corte, con fábricas, entregas de SL,
 traslados y comisiones de INC. Sin detalle íntegro no se publica. No se
 recalculan ventas. El Excel se lee de ese cierre y se contrasta antes de
 subirlo. Un bloqueo por sociedad y mes y finance.sales_export_receipts evitan
 duplicados. Solo se reintentan pendientes ese mismo día. No se sustituyen
 archivos existentes. El nombre definitivo es shopify_sales_{sociedad}_{AAAAMM}.xlsx.
+Antes de publicar se releen los importes, repartos, grupos, totales y el pie
+del detalle. El recibo registra las filas de cada tabla, no los pedidos únicos.
+Los Excel payment_reconciliation siguen un proceso separado durante el mes
+abierto y el día 1 del siguiente mes; no se reescriben el día 2.
 
 Para recuperar el histórico, el Excel definitivo publicado es la referencia. Un cierre ausente en
 `finance.sales_period_freezes` se conserva leyendo ese archivo original en
